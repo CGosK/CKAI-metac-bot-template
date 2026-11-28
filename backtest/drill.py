@@ -37,8 +37,13 @@ SETTINGS = (
     "WIKI_RESEARCH",
     "WIKI_HELPER_MODEL",
     "PREDICTIONS_PER_QUESTION",
+    "PROMPT_VERSION",
+    "PROMPT_EVIDENCE",
+    "REASONING_EFFORT",
+    "FORECASTER_MAX_TOKENS",
 )
 URL = r"https://www\.metaculus\.com/questions/\d+/?"
+G2_FAILED = "Guard G2: units mismatch suspected"  # in a prediction's error after the re-parse failed
 
 
 def _rel(path: Path) -> str:
@@ -62,6 +67,9 @@ def launch(batch: str, command: str) -> Path:
         version = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         version = "unknown"
+    import dotenv
+
+    dotenv.load_dotenv(ROOT / ".env")  # as ckai_bot does; only the model settings below are written
     lines = [f"command: {command}"]
     lines += [f"{var}: {os.getenv(var, '')}" for var in SETTINGS]
     lines += [
@@ -100,6 +108,9 @@ def summary(batch: str) -> dict:
     for r in rows:
         t = by_type[r["type"]]
         t["questions"] += 1
+        dropped = sum(e.count(G2_FAILED) for e in [r.get("error", ""), *r.get("errors", [])])
+        if dropped:
+            t["predictions dropped by G2 after re-parse"] += dropped
         if r["lost"]:
             t["lost"] += 1
             lost.append({"url": r["url"], "type": r["type"], "error": r["error"][:600]})
@@ -113,15 +124,16 @@ def summary(batch: str) -> dict:
 
     events: dict = defaultdict(Counter)
     patterns = {
-        "G1 re-parse": r"Guard G1: (" + URL + r")",
+        # Warning lines only: the error text is repeated in later summaries and banners.
+        "G1 re-parse": r"Guard G1: (" + URL + r"): .*; re-parsing\.$",
         "G1 rescaled": r"Guard G1: option probabilities for (" + URL + r") summed to",
-        "G2 flag": r"Guard G2: units mismatch suspected for (" + URL + r")",
+        "G2 flag": r"Guard G2: units mismatch suspected for (" + URL + r"): .*; re-parsing\.$",
         "G2 fixed by re-parse": r"Guard G2: the re-parse for (" + URL + r") fixed",
         "Wikipedia failed": r"Wikipedia research failed for (" + URL + r")",
         "Wikipedia past deadline": r"Wikipedia research for (" + URL + r") ran past",
     }
     for name, pattern in patterns.items():
-        for url in re.findall(pattern, log_text):
+        for url in re.findall(pattern, log_text, flags=re.M):
             events[kind_of.get(url.rstrip("/"), "unknown")][name] += 1
     other = Counter()
     for name, pattern in {

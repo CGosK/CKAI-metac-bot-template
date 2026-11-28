@@ -659,3 +659,31 @@ def test_g2_signed_ranges_not_flagged(question, parsed, text):
 def test_reparse_instructions_cover_percentage_points():
     text = ng.reparse_instructions(numeric_q(**PP))
     assert "-15 to 15" in text and "'5%' is 5" in text and "percentage points" in text
+
+
+# ---- G2: percent units decide what "%" means (code review of R0) --------------------
+
+PCT_SMALL = dict(upper_bound=1, lower_bound=-1, open_upper_bound=True, open_lower_bound=True, unit_of_measure="%")
+RATIO = dict(upper_bound=2, lower_bound=-2, open_upper_bound=True, open_lower_bound=True, unit_of_measure=None)
+SMALL_WRITTEN = [-0.6, -0.3, 0.1, 0.3, 0.5, 0.8]
+RATIO_WRITTEN = [-2, -1, -0.5, 0.5, 1, 2]
+
+
+def test_g2_flags_percent_slip_when_the_unit_is_percent_on_a_small_range():
+    # "0.3%" read as 0.003 on a "%" question whose range lies within -1 to 1
+    q = numeric_q(**PCT_SMALL)
+    assert ng.units_mismatch(pct([v / 100 for v in SMALL_WRITTEN]), percentile_text(SMALL_WRITTEN, "%"), q)
+    assert ng.units_mismatch(pct(SMALL_WRITTEN), percentile_text(SMALL_WRITTEN, "%"), q) is None
+
+
+def test_g2_leaves_percent_alone_mid_range_when_the_unit_is_not_percent():
+    # a ratio on -2..2 written as percents and parsed as fractions: ambiguous, so not flagged
+    q = numeric_q(**RATIO)
+    assert ng.units_mismatch(pct([v / 100 for v in RATIO_WRITTEN]), percentile_text(RATIO_WRITTEN, "%"), q) is None
+
+
+def test_reparse_percent_wording_follows_the_unit():
+    assert "'5%' is 5, not 0.05" in ng.reparse_instructions(numeric_q(**PCT_SMALL))
+    assert "'5%' is 0.05" in ng.reparse_instructions(numeric_q(upper_bound=1, lower_bound=0, unit_of_measure=None))
+    ratio = ng.reparse_instructions(numeric_q(**RATIO))
+    assert "'5%' is 0.05" not in ratio and "when the range runs 0 to 100" in ratio

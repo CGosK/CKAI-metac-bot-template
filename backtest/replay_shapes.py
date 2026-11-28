@@ -45,8 +45,6 @@ POSITIONS = {
     "high": [0.95, 0.965, 0.98, 0.99, 0.995, 0.998],
 }
 MAGNITUDES = [(1e12, "trillion", "T"), (1e9, "billion", "B"), (1e6, "million", "M"), (1e3, "thousand", "K")]
-CURRENCY = ("$", "usd", "dollar", "eur", "€", "£", "gbp")
-PERCENT_UNIT = ("%", "percent", "pp", "percentage")
 
 
 # ---- fetch -----------------------------------------------------------------------
@@ -176,11 +174,14 @@ def formats(values: list[float], q) -> dict[str, list[tuple[str, float, float | 
             written = float(text.replace(",", ""))
             rows.append((text, written / um, written))
         out["full number (unit has magnitude)"] = rows
-    percent_unit = any(p in unit.lower() for p in PERCENT_UNIT)
+    # What "%" means follows the unit: a percentage unit means the number as written; otherwise a
+    # range within +-1.5 is a fraction, and a 0-to-100 range is percent. Other ranges are ambiguous
+    # (a ratio on -2..2 written as "-2%"), so no percent text is generated for them.
+    pct = numeric_guards.percent_unit(unit)
     small = max(abs(lower), abs(upper)) <= 1.5
-    if (percent_unit or (lower >= -100 and upper <= 100)) and not small:
+    if pct or (lower >= 0 and upper <= 100 and not small):
         out["percent"] = [(f"{_sig(v, 4):g}%", _sig(v, 4), _sig(v, 4) / 100) for v in values]
-    if small:
+    elif small:
         out["percent of a fraction"] = [(f"{_sig(v * 100, 4):g}%", _sig(v * 100, 4) / 100, _sig(v * 100, 4)) for v in values]
     return out
 
@@ -334,11 +335,17 @@ def replay(path: Path) -> None:
     questions = load(path)
     num_stats, num_leads = replay_numeric(questions)
     mc_stats, mc_leads = replay_mc(questions)
-    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+
+    code = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
+            for name in ("numeric_guards.py", "backtest/replay_shapes.py")}
     report = {
         "data": path.name,
         "data_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        "git_head": head,
+        "git_head": git("rev-parse", "HEAD"),
+        "git_dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "code_sha256": code,
         "counts": json.loads(path.read_text())["counts"],
         "numeric": {f"{fmt} | {pos}": dict(c) for (fmt, pos), c in sorted(num_stats.items())},
         "multiple_choice": {label: dict(c) for label, c in mc_stats.items()},

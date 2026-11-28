@@ -417,7 +417,11 @@ def closed_drill_problem(question: MetaculusQuestion, slugs, now: datetime) -> s
     """Why the drill must not forecast this question, or None if it may. It must
     be closed (not upcoming, open or resolved), due to resolve after `now`, and in
     one of the drill's tournaments. A resolved question would meet the template's
-    "Today is" date and the parser's already-resolved rule, which never happen live."""
+    "Today is" date and the parser's already-resolved rule, which never happen live.
+    Conditional questions are refused: their branches carry states of their own.
+    Each question is checked when the batch starts, not again before its own forecast."""
+    if isinstance(question, ConditionalQuestion):
+        return "conditional questions aren't drilled"
     if question.state != QuestionState.CLOSED:
         state = question.state.value if question.state else "unknown"
         return f"state is {state}, not closed"
@@ -978,6 +982,8 @@ def main() -> None:
             parser.error(str(exc))
         if args.per_type is not None and args.per_type < 1:
             parser.error("--per-type needs a number of at least 1")
+        if args.results is not None and args.results.exists():
+            parser.error(f"--results {args.results} exists; runs are never overwritten")
         drill = DrillOptions(slugs, args.per_type, args.seed, args.results)
     elif args.tournaments or args.per_type is not None or args.results is not None:
         parser.error("--tournaments, --per-type and --results need --mode closed_questions")

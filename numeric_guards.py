@@ -197,6 +197,14 @@ _LITERAL_LETTER_UNITS = {
 }
 
 
+_PERCENT_UNIT = re.compile(r"%|\bper ?cent|\bpp\b|percentage[- ]points?", re.IGNORECASE)
+
+
+def percent_unit(unit: str | None) -> bool:
+    """The unit is a percentage or percentage points, so "5%" means 5."""
+    return bool(unit) and bool(_PERCENT_UNIT.search(unit))
+
+
 def _candidates(reading: Reading, unit_mag: float, small_range: bool, unit: str | None) -> list[float]:
     """What the forecaster's written value could mean in the question's unit."""
     values = []
@@ -209,7 +217,8 @@ def _candidates(reading: Reading, unit_mag: float, small_range: bool, unit: str 
         values.append(reading.number)
         if unit_mag != 1:  # "$300,000" on a "million $" question
             values.append(reading.number / unit_mag)
-    if reading.percent and small_range:  # a 0-to-1 range: "5%" means 0.05
+    # A fraction range ("5%" means 0.05), unless the unit says the value is in percent.
+    if reading.percent and small_range and not percent_unit(unit):
         values += [v / 100 for v in values]
     return values
 
@@ -289,7 +298,10 @@ def units_mismatch(parsed: Sequence[Percentile], text: str, question) -> str | N
         signature = _slip_signature(p.value, reading)
         if zero_point is not None and not signature:
             continue  # log-scaled: only the slip's own signature can flag a level
-        if all(_level_mismatch(p.value, c, lower, upper, zero_point, signature)
+        # Mid-range on a linear question: a dropped magnitude word always counts; a percent read
+        # as a fraction counts only when the unit is a percentage (otherwise it's ambiguous).
+        mid_range = signature and (bool(reading.word) or percent_unit(unit))
+        if all(_level_mismatch(p.value, c, lower, upper, zero_point, mid_range)
                for c in _candidates(reading, unit_mag, small_range, unit)):
             flagged += 1
             written = f"{reading.number:g}{' ' + reading.word if reading.word else ''}{'%' if reading.percent else ''}"
@@ -308,14 +320,19 @@ def _plain(x: float) -> str:
 def reparse_instructions(question) -> str:
     """Extra parser instructions for the one re-parse after a units flag."""
     lower, upper = _bounds(question)
+    if percent_unit(question.unit_of_measure):
+        percent_rule = "- Percentages: the unit is a percentage or percentage points, so '5%' is 5, not 0.05."
+    elif max(abs(lower), abs(upper)) <= 1.5:
+        percent_rule = "- Percentages: the range lies within -1.5 to 1.5, so '5%' is 0.05."
+    else:
+        percent_rule = "- Percentages: when the range runs 0 to 100, '5%' is 5, not 0.05."
     unit = question.unit_of_measure or "(unit not stated)"
     return (
         f"- Units check: the question's range is {_plain(lower)} to {_plain(upper)} in the unit: {unit}.\n"
         "- Write every value as a plain number in that unit. Write magnitude words out in full: "
         "'2.4 million' is 2400000 when the unit is people, but 2.4 when the unit is 'million people' "
         "or 'M'.\n"
-        "- Percentages: unless the range lies within -1.5 to 1.5, '5%' is 5, not 0.05 (also for "
-        "percentage points)."
+        + percent_rule
     )
 
 

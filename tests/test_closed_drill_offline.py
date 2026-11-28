@@ -367,11 +367,15 @@ def test_drill_summary_counts_outcomes_and_guard_events(monkeypatch, tmp_path):
         f"W - Guard G2: units mismatch suspected for {u.format(3)}: 3 of 6; re-parsing.",
         f"W - Guard G2: the re-parse for {u.format(3)} fixed the units.",
         "W - Usage guard pause: waiting 10 min before the next call.",
+        # the same error text again in the library's later summaries: not new flags
+        f"W - Encountered errors while predicting: ['Guard G2: units mismatch suspected for {u.format(2)}: 3 of 6']",
+        f"I - Errors: ['Guard G2: units mismatch suspected for {u.format(2)}: 3 of 6']",
+        f"x Guard G1: {u.format(1)}: Parsed option 'Z' matches none",
     ]))
     report = drill.summary("d")
     assert report["by_type"]["NumericQuestion"] == {
         "questions": 2, "lost": 1, "published (dry run)": 1, "with failed predictions": 1,
-        "failed predictions": 2, "minutes": 3.0,
+        "failed predictions": 2, "minutes": 3.0, "predictions dropped by G2 after re-parse": 1,
     }
     assert report["guard_and_research_events"]["MultipleChoiceQuestion"] == {"G1 re-parse": 1, "G1 rescaled": 1}
     assert report["guard_and_research_events"]["NumericQuestion"] == {"G2 flag": 2, "G2 fixed by re-parse": 1}
@@ -408,3 +412,63 @@ def test_replay_formats_slips_and_mc_expectations():
     variants = {label: expect for label, _, expect in rs.mc_variants(["Option 1", "Other"])}
     assert variants["Option X: prefix"] == "raise"  # a real name starts with "option": no stripping
     assert variants["sum 0.98"] == "rescaled" and variants["sum 1.12"] == "raise"
+
+
+def test_drill_refuses_conditional_questions():
+    import ckai_bot
+    from forecasting_tools import ConditionalQuestion
+
+    branch = question(state="open", qid=9)
+    conditional = ConditionalQuestion(
+        question_text="If A, then B?", page_url="https://www.metaculus.com/questions/8/", id_of_question=8,
+        state=question().state, scheduled_resolution_time=NOW + timedelta(days=5), tournament_slugs=[FALL],
+        parent=question(qid=6), child=question(qid=7), question_yes=branch, question_no=branch,
+    )
+    assert "conditional" in ckai_bot.closed_drill_problem(conditional, {FALL}, NOW)
+
+
+def test_as_utc_treats_naive_times_as_utc():
+    import ckai_bot
+
+    naive = datetime(2026, 12, 1, 12, 0)
+    assert ckai_bot._as_utc(naive) == datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    assert ckai_bot._as_utc(None) is None
+
+
+def test_command_line_refuses_an_existing_results_file(monkeypatch, capsys, tmp_path):
+    import ckai_bot
+
+    existing = tmp_path / "results.jsonl"
+    existing.write_text("{}\n")
+    monkeypatch.setattr(sys, "argv", ["ckai_bot.py", "--mode", "closed_questions", "--dry-run", "--tournaments",
+                                      FALL, "--results", str(existing)])
+    with pytest.raises(SystemExit):
+        ckai_bot.main()
+    assert "never overwritten" in capsys.readouterr().err
+    assert existing.read_text() == "{}\n"
+
+
+def test_drill_launch_reads_settings_from_dotenv(monkeypatch, tmp_path):
+    from backtest import drill
+
+    monkeypatch.setattr(drill, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(drill, "ROOT", tmp_path)
+    monkeypatch.setattr(drill.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="x"))
+    monkeypatch.delenv("FORECASTER_MODELS", raising=False)
+    (tmp_path / ".env").write_text("FORECASTER_MODELS=claude-cli/from-dotenv\n")
+    text = drill.launch("d", "cmd").read_text()
+    assert "FORECASTER_MODELS: claude-cli/from-dotenv" in text
+
+
+def test_replay_percent_ground_truth_follows_the_unit():
+    from backtest import replay_shapes as rs
+    from forecasting_tools import NumericQuestion
+
+    def q(lo, hi, unit):
+        return NumericQuestion(question_text="?", page_url="u", upper_bound=hi, lower_bound=lo,
+                               open_upper_bound=True, open_lower_bound=True, unit_of_measure=unit, zero_point=None)
+
+    assert rs.formats([0.3], q(-1, 1, "%"))["percent"] == [("0.3%", 0.3, 0.003)]
+    assert rs.formats([0.3], q(-1, 1, None))["percent of a fraction"] == [("30%", 0.3, 30.0)]
+    seats = rs.formats([6.0], q(-15, 15, "seats"))
+    assert "percent" not in seats and "percent of a fraction" not in seats
