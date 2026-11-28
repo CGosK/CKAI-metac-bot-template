@@ -112,9 +112,12 @@ _LABEL_LINE = re.compile(
     re.IGNORECASE,
 )
 # The template's parser refuses a text that concludes the question has already resolved;
-# the label reader steps aside for such texts and leaves that call to the parser.
+# the label reader steps aside for such texts and leaves that call to the parser. Best
+# effort: a pattern can't match the parser's judgement, and over-declining only means
+# the parser reads the text.
 _RESOLVED_TEXT = re.compile(
-    r"\balready\s+(?:been\s+)?resolved\b|\b(?:has|have|had)\s+(?:already\s+)?(?:been\s+)?resolved\b",
+    r"\balready\b[^.\n]{0,40}?\b(?:resolved|decided|settled|known|determined)\b"
+    r"|\b(?:has|have|had)\s+(?:already\s+)?(?:been\s+)?resolved\b",
     re.IGNORECASE,
 )
 
@@ -263,21 +266,28 @@ _LITERAL_LETTER_UNITS = {
 
 # Percent, per cent, percentage (points), pp, p.p., ppt, pct, %. Not percentile,
 # per centimetre or "pp." (pages).
-_PERCENT_UNIT = re.compile(
-    r"%|\bper[- ]?cent(?:age)?s?\b|\bpp\b(?!\.)|\bp\.\s?p\.|^\s*(?:ppts?|pcts?)\.?\s*$", re.IGNORECASE
+_PERCENT_WORD = re.compile(r"%|\bper[- ]?cent(?:age)?s?\b", re.IGNORECASE)
+_PERCENT_ABBREV = re.compile(
+    r"\bpp\b(?!\.)|\bp\.\s?p\.|\b(?:ppts?|pcts?)\b\.?(?=\s*(?:$|points?\b|pts?\b|change\b|of\b|\())",
+    re.IGNORECASE,
 )
 # With no unit, only phrasing that states the answer's unit counts, not a passing
 # "100 percent renewable" in the question.
 _PERCENT_TEXT = re.compile(
-    r"\b(?:in|as an?|what)\s+per[- ]?cent(?:age)?s?\b|\bpercentage\s+points?\b|\bper[- ]?cent(?:age)?\s+change\b"
-    r"|\(\s*%\s*\)|\bin\s+%",
+    r"\b(?:in|as an?|what)\s+per[- ]?cent(?:age)?s?\b|\bpercentage\b|\bper[- ]?cent(?:age)?\s+change\b"
+    r"|\(\s*(?:%|per[- ]?cent)\s*\)|\bin\s+%",
     re.IGNORECASE,
 )
 
 
 def percent_unit(unit: str | None) -> bool:
     """The unit is a percentage or percentage points, so "5%" means 5."""
-    return bool(unit) and "page" not in unit.lower() and bool(_PERCENT_UNIT.search(unit))
+    if not unit:
+        return False
+    if _PERCENT_WORD.search(unit):
+        return True
+    # pp as an abbreviation of pages isn't percentage points
+    return "page" not in unit.lower() and bool(_PERCENT_ABBREV.search(unit))
 
 
 def percent_question(question) -> bool:

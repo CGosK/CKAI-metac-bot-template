@@ -876,3 +876,40 @@ def test_read_option_labels_reads_numbered_options_and_criteria_wording():
             "Option_A: 0.5\nOption_B: 0.3\nOption_C: 0.2")
     got = ng.read_option_labels(text, ["0", "1", "2+"])
     assert [p.probability for p in got] == pytest.approx([0.5, 0.3, 0.2])
+
+
+
+@pytest.mark.parametrize("unit", ["% of pages indexed", "Share of web pages (%)", "percent of homepage visits",
+                                  "pct points", "pct. points", "ppt change", "pct change", "pct of GDP"])
+def test_percent_unit_more_spellings(unit):
+    assert ng.percent_unit(unit)
+
+
+@pytest.mark.parametrize("text", ["What will the turnout percentage be?", "Unemployment rate (percent) in May?"])
+def test_percent_question_noun_phrasing(text):
+    assert ng.percent_question(numeric_q(unit_of_measure=None, question_text=text))
+
+
+@pytest.mark.parametrize(
+    "opening",
+    ["In practice the outcome is already effectively known.", "The result looks already settled.",
+     "The question has already been decided by the court."],
+)
+def test_read_option_labels_steps_aside_for_already_decided_wording(opening):
+    text = opening + "\n\nOption_A: 0.97\nOption_B: 0.02\nOption_C: 0.01"
+    assert ng.read_option_labels(text, OPTIONS) is None
+
+
+@pytest.mark.parametrize(
+    ("values", "read"),
+    [((0.5, 0.3, 0.19), True), ((0.5, 0.3, 0.21), True), ((0.5, 0.3, 0.18), False), ((0.5, 0.3, 0.22), False)],
+)
+def test_read_option_labels_sum_boundary_without_percent(values, read):
+    text = labels(*(f"Option_{chr(65 + i)}: {v}" for i, v in enumerate(values)))
+    assert (ng.read_option_labels(text, OPTIONS) is not None) is read
+
+
+def test_read_option_labels_declines_shortened_names():
+    options = ["Google (incl. Google DeepMind)", "Anthropic", "Other"]
+    text = labels("Option_A (Google): 0.5", "Option_B (Anthropic): 0.3", "Option_C (Other): 0.2")
+    assert ng.read_option_labels(text, options) is None
