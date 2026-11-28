@@ -90,9 +90,10 @@ def test_num_oob_asks_for_out_of_range_probabilities(monkeypatch):
     q = numeric_q()
     p = template_prompt("numeric", q, monkeypatch)
     new = prompts_r9.apply("num-oob", "numeric", p, q)
-    assert "below 80 index points" in new and "above 120 index points" in new
+    assert "below 80.0 index points" in new and "above 120.0 index points" in new  # as main.py writes bounds
     assert new.index("(g) The probability") < new.index(prompts_r9.NUMERIC_LAST)
-    assert len(new) > len(p)
+    step = new[: new.index(prompts_r9.NUMERIC_LAST)].rsplit("Before your final answer you also write:", 1)[1]
+    assert new.replace("Before your final answer you also write:" + step, "") == p  # nothing else changed
 
 
 @pytest.mark.parametrize(("upper_open", "lower_open"), [(True, True), (True, False), (False, True), (False, False)])
@@ -103,6 +104,11 @@ def test_num_neutral_replaces_each_open_bound_sentence(monkeypatch, upper_open, 
     assert "question creator thinks" not in new
     assert ("goes up to 120" in new) == upper_open and ("starts at 80" in new) == lower_open
     assert ("can not be higher than 120" in new) == (not upper_open)
+    back = new.replace("The range shown for this question goes up to 120.0 index points; the outcome may be above it.",
+                       "The question creator thinks the number is likely not higher than 120.0 index points.")
+    back = back.replace("The range shown for this question starts at 80.0 index points; the outcome may be below it.",
+                        "The question creator thinks the number is likely not lower than 80.0 index points.")
+    assert back == p  # only the bound sentences changed, blank lines kept
 
 
 def test_num_logscore_adds_the_scoring_paragraph(monkeypatch):
@@ -116,8 +122,10 @@ def test_mc_arms(monkeypatch):
     noquo = prompts_r9.apply("mc-noquo", "multiple_choice", p, mc_q())
     assert "status quo outcome since" not in noquo and prompts_r9.MC_NO_STATUS_QUO in noquo
     assert "(b) The status quo outcome if nothing changed." in noquo  # only the weighting clause goes
+    assert noquo.replace(prompts_r9.MC_NO_STATUS_QUO, prompts_r9.MC_STATUS_QUO) == p
     scored = prompts_r9.apply("mc-logscore", "multiple_choice", p, mc_q())
     assert prompts_r9.MC_SCORING in scored and scored.index(prompts_r9.MC_SCORING) < scored.index(prompts_r9.MC_LAST)
+    assert scored.replace(prompts_r9.MC_SCORING + "\n\n", "") == p
 
 
 def test_arms_refuse_unknown_wrong_kind_and_missing_text():
@@ -217,31 +225,122 @@ def test_pooling():
     assert round9.pooled_probs(mc, opts) == pytest.approx([0.7, 0.3])
 
 
+LAUNCH = ("command: run\nforecaster: claude-cli/claude-opus-5-5\neffort: high\nquestions_sha256: abc\n"
+          "data_block: off\nprompt_arm: {arm}\n")
+
+
+def write_batch(root, name, qs, p_true, arm="template", skip=()):
+    d = root / "runs" / name
+    d.mkdir(parents=True)
+    (d / "launch.txt").write_text(LAUNCH.format(arm=arm))
+    rows = []
+    for q in qs:
+        if q["id"] in skip:
+            continue
+        p = p_true(q) if callable(p_true) else p_true
+        rows.append({"id": q["id"], "k": 0, "prediction": p,
+                     "options": {"a": p, "b": (1 - p) / 3, "c": (1 - p) / 3, "d": (1 - p) / 3}})
+    (d / "predictions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def mc_items(days=("2026-08-03", "2026-08-04", "2026-08-06", "2026-08-07"), per=5):
+    qs = [{"id": f"q{i}{j}", "question_type": "multiple_choice", "role": "primary", "split": "screen",
+           "cluster": day, "options": ["a", "b", "c", "d"], "outcome": 0}
+          for i, day in enumerate(days) for j in range(per)]
+    return qs + [{**qs[0], "id": "conf", "split": "confirm"}, {**qs[0], "id": "bk", "role": "backup"}]
+
+
 def test_compare_pairs_arms_with_the_control_by_date_cluster(monkeypatch, tmp_path):
     from backtest import round9, score
 
     monkeypatch.setattr(score, "RUNS", tmp_path / "runs")
-    qs = []
-    for i, day in enumerate(["2026-08-03", "2026-08-04", "2026-08-06", "2026-08-07"]):
-        for j in range(2):
-            qs.append({"id": f"q{i}{j}", "question_type": "multiple_choice", "role": "primary", "split": "screen",
-                       "cluster": day, "options": ["a", "b", "c", "d"], "outcome": 0})
-    qs.append({**qs[0], "id": "conf", "split": "confirm"})
+    qs = mc_items()
     outcomes = tmp_path / "outcomes.json"
     outcomes.write_text(json.dumps({"questions": qs}))
-
-    def batch(name, p_true):
-        d = tmp_path / "runs" / name
-        d.mkdir(parents=True)
-        rows = [{"id": q["id"], "k": 0, "prediction": p_true,
-                 "options": {"a": p_true, "b": (1 - p_true) / 3, "c": (1 - p_true) / 3, "d": (1 - p_true) / 3}}
-                for q in qs]
-        (d / "predictions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-
-    batch("ctl", 0.25)
-    batch("better", 0.5)
+    write_batch(tmp_path, "ctl", qs, 0.25)
+    # the arm's gain varies by item, so the interval has width
+    write_batch(tmp_path, "better", qs, lambda q: 0.4 + 0.01 * (sum(map(ord, q["id"])) % 13), "mc-noquo")
     res = round9.compare("multiple_choice", "screen", "ctl", ["better"], outcomes=outcomes)
     arm = res["arms"]["better"]
-    assert arm["items"] == 8 and arm["clusters"] == 4 and arm["missing"] == 0
-    assert arm["mean_gain"] == pytest.approx(50.0)  # log(0.5*4)/log(4)*100 - 0
-    assert arm["lower80_one_sided"] == pytest.approx(50.0)
+    assert res["items"] == 20 and arm["scored"] and arm["items"] == 20 and arm["clusters"] == 4
+    assert arm["mean_gain"] == pytest.approx(arm["arm_mean"] - arm["control_mean"])
+    assert arm["ci95"][0] < arm["mean_gain"] < arm["ci95"][1]
+    assert arm["ci95"][0] < arm["lower80_one_sided"] < arm["mean_gain"]
+    assert arm["brier"]["mean_gain"] > 0  # lower Brier for the arm
+
+
+def test_compare_reports_missing_items_by_side_and_applies_the_failure_rule(monkeypatch, tmp_path):
+    from backtest import round9, score
+
+    monkeypatch.setattr(score, "RUNS", tmp_path / "runs")
+    qs = mc_items(per=10)  # 40 screen items: one missing is 2.5%, three are 7.5%
+    outcomes = tmp_path / "outcomes.json"
+    outcomes.write_text(json.dumps({"questions": qs}))
+    write_batch(tmp_path, "ctl", qs, 0.25, skip={"q00"})
+    write_batch(tmp_path, "few", qs, 0.5, "mc-noquo", skip={"q11"})
+    write_batch(tmp_path, "many", qs, 0.5, "mc-noquo", skip={"q11", "q12", "q13"})
+    res = round9.compare("multiple_choice", "screen", "ctl", ["few", "many"], outcomes=outcomes)
+    assert res["control_missing"] == ["q00"]
+    few, many = res["arms"]["few"], res["arms"]["many"]
+    assert few["arm_missing"] == ["q11"] and few["scored"] and few["items"] == 38
+    assert many["scored"] is False and "parse failures 7.5%" in many["why"]
+
+
+def test_compare_refuses_batches_that_dont_belong_together(monkeypatch, tmp_path):
+    from backtest import round9, score
+
+    monkeypatch.setattr(score, "RUNS", tmp_path / "runs")
+    qs = mc_items()
+    outcomes = tmp_path / "outcomes.json"
+    outcomes.write_text(json.dumps({"questions": qs}))
+    write_batch(tmp_path, "ctl", qs, 0.25, arm="mc-logscore")  # not a template control
+    write_batch(tmp_path, "arm", qs, 0.5, "mc-noquo")
+    d = tmp_path / "runs" / "other"
+    write_batch(tmp_path, "other", qs, 0.5, "mc-noquo")
+    (d / "launch.txt").write_text((d / "launch.txt").read_text().replace("data_block: off", "data_block: ours"))
+    res = round9.compare("multiple_choice", "screen", "ctl", ["arm", "other"], outcomes=outcomes)
+    assert res["arms"]["arm"]["scored"] is False and "not template" in res["arms"]["arm"]["why"]
+    assert "data_block differs" in res["arms"]["other"]["why"]
+
+
+def test_runner_refuses_round9_items_without_an_arm_and_skips_backups(monkeypatch, tmp_path):
+    from backtest import run
+
+    data = tmp_path / "r9.json"
+    data.write_text(json.dumps({"round": 9, "sha256": "x", "dataset_commit": "c", "freeze_from": "2026-08-01",
+                                "questions": mc_items()}))
+    monkeypatch.setattr(sys, "argv", ["run.py", "--batch", "t", "--dataset", str(data)])
+    monkeypatch.setattr(run, "block_metaculus", lambda: None)
+    monkeypatch.setattr(run, "DATA_BLOCK_PLAN", run.DATA_BLOCK_PLAN)  # main() reassigns it; restore after
+    monkeypatch.setattr(run, "QUESTIONS", run.QUESTIONS)
+    with pytest.raises(SystemExit):
+        run.main()
+
+
+def test_resume_with_an_arm_and_a_data_block_checks_the_technique_plan_only(monkeypatch):
+    from backtest import run
+
+    monkeypatch.setattr(run, "DATA_BLOCK_PLAN", run.ROUND7_PLAN)  # an arm run on round-7 items
+
+    first = (f"prompt_arm: num11\nprompts_r9_sha256: {run._sha256(run.ROOT / 'prompts_r9.py')}\n"
+             f"plan_sha256: {run._sha256(run.TECHNIQUE_PLAN) if run.TECHNIQUE_PLAN.exists() else 'missing'}\n"
+             f"data_block: off\ndata_research_sha256: {run._sha256(run.ROOT / 'data_research.py')}\n")
+    args = argparse.Namespace(forecaster=run.FORECASTER, effort=run.DEFAULT_EFFORT, prompt="template",
+                              evidence=False, reverse=False, data_block="off", arm="num11")
+    if run.TECHNIQUE_PLAN.exists():
+        assert run.check_resume_settings(first, args) is None
+
+
+def test_compare_means_are_cluster_means_with_uneven_clusters(monkeypatch, tmp_path):
+    from backtest import round9, score
+
+    monkeypatch.setattr(score, "RUNS", tmp_path / "runs")
+    qs = [q for q in mc_items(per=6) if not (q["cluster"] == "2026-08-03" and q["id"][-1] in "12345")]
+    outcomes = tmp_path / "outcomes.json"
+    outcomes.write_text(json.dumps({"questions": qs}))
+    p = lambda q: 0.9 if q["cluster"] == "2026-08-03" else 0.3  # noqa: E731
+    write_batch(tmp_path, "ctl", qs, 0.25)
+    write_batch(tmp_path, "arm", qs, p, "mc-noquo")
+    arm = round9.compare("multiple_choice", "screen", "ctl", ["arm"], outcomes=outcomes)["arms"]["arm"]
+    per_cluster = [round9.sn.mc_baseline([v, (1 - v) / 3, (1 - v) / 3, (1 - v) / 3], 0) for v in (0.9, 0.3, 0.3, 0.3)]
+    assert arm["arm_mean"] == pytest.approx(sum(per_cluster) / 4)  # one item in the first cluster, six in the others

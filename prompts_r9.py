@@ -47,8 +47,8 @@ MC_NO_STATUS_QUO = (
     "You write your rationale remembering that good forecasters leave some moderate probability on most options to "
     "account for unexpected outcomes."
 )
-OPEN_UPPER = re.compile(r"The question creator thinks the number is likely not higher than (.+?)\.\s*$", re.M)
-OPEN_LOWER = re.compile(r"The question creator thinks the number is likely not lower than (.+?)\.\s*$", re.M)
+OPEN_UPPER = re.compile(r"The question creator thinks the number is likely not higher than (.+?)\.[ \t]*$", re.M)
+OPEN_LOWER = re.compile(r"The question creator thinks the number is likely not lower than (.+?)\.[ \t]*$", re.M)
 
 NUMERIC_SCORING = (
     "How your forecast is scored: by the log of the probability your distribution gives the actual outcome, compared "
@@ -91,10 +91,11 @@ def _insert_before(prompt: str, anchor: str, text: str, arm: str) -> str:
     return _replace_once(prompt, anchor, text + "\n\n" + anchor, arm)
 
 
-def _bound(value) -> str:
-    import numeric_guards
-
-    return numeric_guards._plain(float(value))
+def _template_bounds(question) -> tuple[str, str]:
+    """The bounds as main.py's bound sentences write them (nominal bounds when set, as stored)."""
+    upper = question.nominal_upper_bound if getattr(question, "nominal_upper_bound", None) is not None else question.upper_bound
+    lower = question.nominal_lower_bound if getattr(question, "nominal_lower_bound", None) is not None else question.lower_bound
+    return f"{lower}", f"{upper}"
 
 
 def apply(arm: str, kind: str, prompt: str, question=None) -> str:
@@ -108,9 +109,7 @@ def apply(arm: str, kind: str, prompt: str, question=None) -> str:
     if arm == "num11":
         return _replace_once(prompt, NUMERIC_ANSWER_6, NUMERIC_ANSWER_11, arm)
     if arm == "num-oob":
-        import numeric_guards
-
-        lower, upper = (_bound(b) for b in numeric_guards._bounds(question))
+        lower, upper = _template_bounds(question)
         unit = f" {question.unit_of_measure}" if getattr(question, "unit_of_measure", None) else ""
         step = (
             "Before your final answer you also write:\n"

@@ -243,6 +243,7 @@ def write_launch(batch_dir: Path, meta: dict, args: argparse.Namespace) -> None:
         "data_research_sha256": _sha256(ROOT / "data_research.py") if args.data_block else "unused",
         "prompt_arm": getattr(args, "arm", None) or "unused",
         "prompts_r9_sha256": _sha256(ROOT / "prompts_r9.py") if getattr(args, "arm", None) is not None else "unused",
+        "roles": "primary only (round 9: backups are never scored)" if meta.get("round") == 9 else "all",
         "start": args.start,
         "limit": args.limit,
         "parallel": args.parallel,
@@ -336,6 +337,8 @@ def check_resume_settings(first_launch: str, args: argparse.Namespace) -> str | 
         return "prompts_r9.py changed since this batch's first launch."
     if getattr(args, "arm", None) is not None and lines.get("plan_sha256") != _sha256(TECHNIQUE_PLAN):
         return f"the plan ({TECHNIQUE_PLAN.name}) changed since this batch's first launch."
+    if getattr(args, "arm", None) is not None:  # the technique plan was checked above, not the data-block plan
+        return None
     if args.data_block and not DATA_BLOCK_PLAN.exists():
         return f"the plan (benchmarks/{DATA_BLOCK_PLAN.name}) is missing; it is hashed into every launch."
     if args.data_block and lines.get("plan_sha256") != _sha256(DATA_BLOCK_PLAN):
@@ -740,6 +743,8 @@ def main() -> None:
         DATA_BLOCK_PLAN = {6: ROUND6_PLAN, 7: ROUND7_PLAN, 9: TECHNIQUE_PLAN}[meta["round"]]
     if meta.get("round") == 9 and args.arm is None:
         parser.error("round-9 items need --arm (template for the control)")
+    if meta.get("round") == 9:  # backups are never scored (round9.compare): don't spend calls on them
+        meta = {**meta, "questions": [q for q in meta["questions"] if q.get("role") != "backup"]}
     questions = meta["questions"]
     end = None if args.limit is None else args.start + args.limit
     chosen = questions[args.start : end]

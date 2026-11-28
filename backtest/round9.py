@@ -206,28 +206,101 @@ def item_score(q: dict, rows: list[dict], pool: str | None = None) -> float:
     return sn.mc_baseline(pooled_probs(rows, q["options"], pool or "mean"), q["outcome"])
 
 
+FAIL_SHARE = 0.05  # plan: an arm with more than 5% parse failures is reported, not scored
+
+
+def first_launch(batch: str) -> dict[str, str]:
+    """The first launch block of a batch's launch.txt (resumes append more)."""
+    text = (score.RUNS / batch / "launch.txt").read_text()
+    lines: dict[str, str] = {}
+    for line in text.splitlines():
+        if ": " not in line:
+            continue
+        key, value = line.split(": ", 1)
+        if key == "command" and "command" in lines:
+            break
+        lines.setdefault(key, value)
+    return lines
+
+
+def launch_problems(control: str, arm: str) -> list[str]:
+    """Why the two batches can't be compared: a control not run as the template, or different items or
+    data-block settings."""
+    c, a = first_launch(control), first_launch(arm)
+    out = []
+    if c.get("prompt_arm") != "template":
+        out.append(f"control {control} ran prompt_arm {c.get('prompt_arm')!r}, not template")
+    for key in ("questions_sha256", "data_block", "forecaster", "effort"):
+        if c.get(key) != a.get(key):
+            out.append(f"{key} differs: {c.get(key)!r} vs {a.get(key)!r}")
+    return out
+
+
+def cluster_means(values: dict[str, float], groups: dict[str, str]) -> float:
+    by: dict[str, list[float]] = defaultdict(list)
+    for qid, v in values.items():
+        by[groups[qid]].append(v)
+    return statistics.fmean(statistics.fmean(v) for v in by.values())
+
+
+def mc_brier(q: dict, rows: list[dict], pool: str | None = None) -> float:
+    probs = pooled_probs(rows, q["options"], pool or "mean")
+    return sum((p - (1.0 if i == q["outcome"] else 0.0)) ** 2 for i, p in enumerate(probs))
+
+
+def paired(diffs: dict[str, float], groups: dict[str, str]) -> dict:
+    mean, lo, hi, p = score.cluster_t(diffs, groups)
+    n_clusters = len(set(groups.values()))
+    half95 = (hi - lo) / 2
+    se = half95 / score.t_quantile(0.975, n_clusters - 1) if half95 else 0.0
+    return {"mean_gain": mean, "ci95": [lo, hi], "p": p,
+            "lower80_one_sided": mean - score.t_quantile(0.80, n_clusters - 1) * se}
+
+
 def compare(kind: str, split: str, control: str, arms: list[str], pool: str | None = None,
             outcomes: Path = OUTCOMES) -> dict:
+    """Each arm paired with the control on the split's resolved primary items. Gains are arm minus control in
+    Metaculus baseline points (higher is better); for multiple choice also control minus arm Brier."""
     meta = json.loads(outcomes.read_text())
     qs = {q["id"]: q for q in meta["questions"]
           if q["question_type"] == kind and q["role"] == "primary" and q["outcome"] is not None
           and (split == "all" or q["split"] == split)}
+    unresolved = sum(1 for q in meta["questions"] if q["question_type"] == kind and q["role"] == "primary"
+                     and q["outcome"] is None and (split == "all" or q["split"] == split))
     base = batch_rows(control)
-    result = {"kind": kind, "split": split, "control": control, "pool": pool or "live default", "arms": {}}
+    control_missing = sorted(qid for qid in qs if qid not in base)
+    result = {"kind": kind, "split": split, "control": control, "pool": pool or "live default",
+              "items": len(qs), "unresolved_items": unresolved,
+              "control_missing": control_missing,
+              "control_failure_share": len(control_missing) / len(qs) if qs else None, "arms": {}}
     for arm in arms:
         rows = batch_rows(arm)
+        arm_missing = sorted(qid for qid in qs if qid not in rows)
+        entry: dict = {"arm_missing": arm_missing, "failure_share": len(arm_missing) / len(qs) if qs else None}
+        problems = launch_problems(control, arm)
+        if problems:
+            entry.update(scored=False, why="; ".join(problems))
+            result["arms"][arm] = entry
+            continue
+        if entry["failure_share"] is not None and entry["failure_share"] > FAIL_SHARE:
+            entry.update(scored=False, why=f"parse failures {entry['failure_share']:.1%} > {FAIL_SHARE:.0%}")
+            result["arms"][arm] = entry
+            continue
         common = [qid for qid in qs if qid in base and qid in rows]
-        diffs = {qid: item_score(qs[qid], rows[qid], pool) - item_score(qs[qid], base[qid], pool) for qid in common}
         groups = {qid: qs[qid]["cluster"] for qid in common}
-        mean, lo, hi, p = score.cluster_t(diffs, groups)
-        n_clusters = len(set(groups.values()))
-        half95 = (hi - lo) / 2
-        se = half95 / score.t_quantile(0.975, n_clusters - 1) if half95 else 0.0
-        lower80 = mean - score.t_quantile(0.80, n_clusters - 1) * se  # one-sided 80% bound
-        result["arms"][arm] = {"items": len(common), "missing": len(qs) - len(common), "clusters": n_clusters,
-                               "mean_gain": mean, "ci95": [lo, hi], "p": p, "lower80_one_sided": lower80,
-                               "control_mean": statistics.fmean(item_score(qs[q], base[q], pool) for q in common),
-                               "arm_mean": statistics.fmean(item_score(qs[q], rows[q], pool) for q in common)}
+        if len(set(groups.values())) < 2:
+            entry.update(scored=False, why="fewer than 2 date clusters with both forecasts")
+            result["arms"][arm] = entry
+            continue
+        ctl = {qid: item_score(qs[qid], base[qid], pool) for qid in common}
+        ours = {qid: item_score(qs[qid], rows[qid], pool) for qid in common}
+        entry.update(scored=True, items=len(common), clusters=len(set(groups.values())),
+                     control_mean=cluster_means(ctl, groups), arm_mean=cluster_means(ours, groups),
+                     **paired({qid: ours[qid] - ctl[qid] for qid in common}, groups))
+        if kind == "multiple_choice":
+            entry["brier"] = paired({qid: mc_brier(qs[qid], base[qid], pool) - mc_brier(qs[qid], rows[qid], pool)
+                                     for qid in common}, groups)
+        result["arms"][arm] = entry
     return result
 
 
