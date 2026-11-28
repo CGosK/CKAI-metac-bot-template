@@ -821,10 +821,10 @@ class CkaiBot(FallTemplateBot2026):
         except ValueError as exc:
             # The template's sum check used to trigger the parser's retries; give one re-parse instead.
             logger.warning(f"Guard G1: {question.page_url}: {exc}; re-parsing.")
-            parsed = await parse(
-                parsing_instructions + "\n" + numeric_guards.mc_reparse_instructions(question.options)
-            )
             try:
+                parsed = await parse(
+                    parsing_instructions + "\n" + numeric_guards.mc_reparse_instructions(question.options)
+                )
                 predicted_option_list, rescaled_from = numeric_guards.build_option_list(parsed, question.options)
             except ValueError as again:
                 raise ValueError(

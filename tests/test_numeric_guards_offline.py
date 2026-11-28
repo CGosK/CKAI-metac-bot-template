@@ -692,7 +692,7 @@ def test_reparse_percent_wording_follows_the_unit():
 @pytest.mark.parametrize(
     "unit",
     ["%", "percent", "Percent", "per cent", "percentage", "Percentage points", "percentage point", "pp", "p.p.",
-     "p. p.", "ppt", "ppts", "pct", "% of GDP", "GDP growth (%)", "monthly percent change"],
+     "p. p.", "ppt", "ppts", "pct", "% of GDP", "GDP growth (%)", "monthly percent change", "per-cent"],
 )
 def test_percent_unit_matches(unit):
     assert ng.percent_unit(unit)
@@ -700,8 +700,8 @@ def test_percent_unit_matches(unit):
 
 @pytest.mark.parametrize(
     "unit",
-    [None, "", "percentile", "per centimetre", "pp. (pages)", "ppm", "ppb", "app downloads", "bps", "basis points",
-     "people", "USD", "seats"],
+    [None, "", "percentile", "per centimetre", "pp. (pages)", "pp (pages)", "pages (pp)", "ppm", "ppb",
+     "app downloads", "bps", "basis points", "people", "USD", "seats", "PCT applications", "ppt emissions"],
 )
 def test_percent_unit_rejects(unit):
     assert not ng.percent_unit(unit)
@@ -712,6 +712,11 @@ def test_percent_question_falls_back_to_the_text_only_without_a_unit():
     assert ng.percent_question(numeric_q(unit_of_measure="  ", question_text="Change in percentage points?"))
     assert not ng.percent_question(numeric_q(unit_of_measure="index points", question_text="What percent of X?"))
     assert not ng.percent_question(numeric_q(unit_of_measure=None, question_text="What will the 90th percentile be?"))
+    assert ng.percent_question(numeric_q(unit_of_measure=None, question_text="What percentage of seats will X win?"))
+    assert ng.percent_question(numeric_q(unit_of_measure=None, question_text="Unemployment rate (%) in March?"))
+    # a passing mention is not the answer's unit
+    assert not ng.percent_question(numeric_q(unit_of_measure=None,
+                                             question_text="What share of power will be 100 percent renewable?"))
 
 
 def test_g2_percent_slip_caught_for_pct_and_pp_spellings_on_small_ranges():
@@ -760,8 +765,10 @@ def labels(*lines, before="I weigh the options.\n\n"):
     [
         (labels("Option_A: 0.6", "Option_B: 0.1", "Option_C: 0.3"), [0.6, 0.1, 0.3]),
         (labels("**Option_A:** 60%", "**Option_B:** 10%", "**Option_C:** 30%"), [0.6, 0.1, 0.3]),
-        (labels("- Option A (Red): 60", "- Option B (Blue): 10", "- Option C (Green): 30"), [0.6, 0.1, 0.3]),
-        (labels("Option_A (45): 0.08", "Option_B (46): .5", "Option_C (≥50): 0.42"), [0.08, 0.5, 0.42]),
+        (labels("- Option A (Red): 60", "- Option B (blue - dark): 10", "- Option C (Green): 30"), [0.6, 0.1, 0.3]),
+        (labels("Option_A: 0.6", "Option_B: 0.1", "Option_C: 0.3").replace("\n", "\r\n"), [0.6, 0.1, 0.3]),
+        (labels("Option_A: 0.2", "Option_B: 0.2", "Option_C: 0.6", "On reflection I move weight to Green.",
+                "Option_A: 0.1", "Option_B: 0.2", "Option_C: 0.7"), [0.1, 0.2, 0.7]),
         (labels("Option_A: 0.6", "Option_B: 0.1", "Option_C: 0.3") + "\n\n\n", [0.6, 0.1, 0.3]),
         (labels("option_a: 1", "option_b: 0", "option_c: 0"), [1.0, 0.0, 0.0]),
     ],
@@ -823,3 +830,49 @@ def test_mc_override_falls_back_to_the_parser_when_labels_dont_sum(monkeypatch):
     result = asyncio.run(bot._multiple_choice_prompt_to_forecast(mc_question(), "PROMPT"))
     assert len(capture.calls) == 1
     assert [o.probability for o in result.prediction_value.predicted_options] == pytest.approx([0.5, 0.3, 0.2])
+
+
+
+def test_g2_incidental_percent_in_text_keeps_a_fraction_range():
+    # no unit, range 0..1, the text mentions "100 percent": "0.3%" is honestly 0.003
+    q = numeric_q(upper_bound=1, lower_bound=0, open_upper_bound=False, open_lower_bound=False, unit_of_measure=None,
+                  question_text="What share of grid power will come from plants that are 100 percent renewable?")
+    written = [0.3, 0.4, 0.6, 0.8, 1.0, 1.2]
+    assert ng.units_mismatch(pct([v / 100 for v in written]), percentile_text(written, "%"), q) is None
+    assert "'5%' is 0.05" in ng.reparse_instructions(q)
+
+
+@pytest.mark.parametrize(
+    ("text", "options"),
+    [
+        (labels("Option_A (Green): 0.6", "Option_B (Blue – dark): 0.3", "Option_C (Red): 0.1"), OPTIONS),
+        (labels("Option_A: 0.8", "Option_B: 0.2"), ["Option B", "Option A"]),
+        (labels("Option_A: 0.8", "Option_B: 0.2"), ["B", "A"]),
+        ("The question had already been resolved by then.\n" + "\n".join(["Option_A: 0.98", "Option_B: 0.01",
+                                                                       "Option_C: 0.01"]), OPTIONS),
+        ("The question has already resolved: Red won.\n\n" + "\n".join(["Option_A: 0.98", "Option_B: 0.01",
+                                                                          "Option_C: 0.01"]), OPTIONS),
+        (labels("Option_A: 95", "Option_B: 0.03", "Option_C: 0.02"), OPTIONS),  # mixed scale
+        (labels("Option_A: 95%", "Option_B: 3", "Option_C: 2"), OPTIONS),  # % on some lines only
+        (labels("Option_A: 0.6", "Option_B: 0.1", "Option_C: 0.2"), OPTIONS),  # decimals summing to 0.9
+    ],
+)
+def test_read_option_labels_declines_doubtful_blocks(text, options):
+    assert ng.read_option_labels(text, options) is None
+
+
+def test_mc_override_labels_a_reparse_that_raises(monkeypatch):
+    bot = make_bot()
+    fake_reasoning(monkeypatch, "Red 70, Green 30")
+    capture = Capture([[po("Red", 0.7), po("Green", 0.3)], ValueError("Sampled outputs are not the same")])
+    monkeypatch.setattr(main, "structure_output", capture)
+    with pytest.raises(ValueError, match="Guard G1: still failing after the re-parse.*not the same"):
+        asyncio.run(bot._multiple_choice_prompt_to_forecast(mc_question(), "PROMPT"))
+
+
+def test_read_option_labels_reads_numbered_options_and_criteria_wording():
+    # options that are counts, not letters; "resolves as No if" and "is resolved by" are criteria wording
+    text = ("The question resolves as No if nothing is filed, and it is resolved by the court record.\n\n"
+            "Option_A: 0.5\nOption_B: 0.3\nOption_C: 0.2")
+    got = ng.read_option_labels(text, ["0", "1", "2+"])
+    assert [p.probability for p in got] == pytest.approx([0.5, 0.3, 0.2])

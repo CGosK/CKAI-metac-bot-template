@@ -107,8 +107,14 @@ def match_options(parsed: Sequence[PredictedOption], options: Sequence[str]) -> 
 # "Option_A: 0.36", "**Option B:** 36%", "- Option_C (Anthropic): 0.2": the template asks the
 # forecaster for its final probabilities in question order as Option_A to Option_N.
 _LABEL_LINE = re.compile(
-    r"^\s*(?:[-*\u2022]\s*)?\**\s*Option[_ ]?([A-Z])\b\s*(?:\([^)\n]*\))?\s*\**\s*[:=]\s*\**\s*"
+    r"^\s*(?:[-*\u2022]\s*)?\**\s*Option[_ ]?([A-Z])\b\s*(?:\(([^)\n]*)\))?\s*\**\s*[:=]\s*\**\s*"
     r"(\d+(?:\.\d+)?|\.\d+)\s*(%)?\s*\**\s*$",
+    re.IGNORECASE,
+)
+# The template's parser refuses a text that concludes the question has already resolved;
+# the label reader steps aside for such texts and leaves that call to the parser.
+_RESOLVED_TEXT = re.compile(
+    r"\balready\s+(?:been\s+)?resolved\b|\b(?:has|have|had)\s+(?:already\s+)?(?:been\s+)?resolved\b",
     re.IGNORECASE,
 )
 
@@ -117,10 +123,20 @@ def read_option_labels(text: str, options: Sequence[str]) -> list[PredictedOptio
     """The forecaster's final "Option_A: p" ... "Option_N: p" lines, read in question
     order, which is the order the template's prompt gives them in. Only when the text
     ends with exactly one such line per option, A to N in order, and the line before
-    them isn't another; otherwise None and the LLM parser reads the text. Values are
-    percent if any carries % or is above 1."""
+    them isn't another; otherwise None and the LLM parser reads the text. It also
+    declines when:
+    - a name written after a label isn't that position's option ("Option_A (Green)"
+      when Green is the third option), or an option is itself named like a label (a
+      single letter, or starting with "option");
+    - the text says the question has already resolved (the parser's call);
+    - the scale is mixed (some lines with %, some without), or values without % don't
+      sum to 1 (0.99 to 1.01; above 1 they're read as percent and must sum to 100).
+    Only an all-% block goes on to G1's rescaling of sums between 0.90 and 1.10."""
     n = len(options)
     if not 2 <= n <= 26:
+        return None
+    keys = [option_key(o) for o in options]
+    if any((len(k) == 1 and k.isalpha()) or k.startswith("option") for k in keys) or _RESOLVED_TEXT.search(str(text)):
         return None
     lines = [line for line in str(text).strip().splitlines() if line.strip()]
     if len(lines) < n or (len(lines) > n and _LABEL_LINE.match(lines[-n - 1])):
@@ -128,9 +144,16 @@ def read_option_labels(text: str, options: Sequence[str]) -> list[PredictedOptio
     matches = [_LABEL_LINE.match(line) for line in lines[-n:]]
     if not all(matches) or [m.group(1).upper() for m in matches] != [chr(65 + i) for i in range(n)]:
         return None
-    values = [float(m.group(2)) for m in matches]
-    if any(m.group(3) for m in matches) or max(values) > 1:
+    if any(m.group(2) is not None and option_key(m.group(2)) != key for m, key in zip(matches, keys)):
+        return None
+    values = [float(m.group(3)) for m in matches]
+    percents = [bool(m.group(4)) for m in matches]
+    if any(percents) and not all(percents):
+        return None
+    if all(percents) or max(values) > 1:
         values = [v / 100 for v in values]
+    if not all(percents) and not SUM_UNCHANGED[0] <= sum(values) <= SUM_UNCHANGED[1]:
+        return None
     return [PredictedOption(option_name=str(o), probability=v) for o, v in zip(options, values)]
 
 
@@ -241,13 +264,20 @@ _LITERAL_LETTER_UNITS = {
 # Percent, per cent, percentage (points), pp, p.p., ppt, pct, %. Not percentile,
 # per centimetre or "pp." (pages).
 _PERCENT_UNIT = re.compile(
-    r"%|\bper ?cent(?:age)?s?\b|\bpp\b(?!\.)|\bp\.\s?p\.|\bppts?\b|\bpcts?\b", re.IGNORECASE
+    r"%|\bper[- ]?cent(?:age)?s?\b|\bpp\b(?!\.)|\bp\.\s?p\.|^\s*(?:ppts?|pcts?)\.?\s*$", re.IGNORECASE
+)
+# With no unit, only phrasing that states the answer's unit counts, not a passing
+# "100 percent renewable" in the question.
+_PERCENT_TEXT = re.compile(
+    r"\b(?:in|as an?|what)\s+per[- ]?cent(?:age)?s?\b|\bpercentage\s+points?\b|\bper[- ]?cent(?:age)?\s+change\b"
+    r"|\(\s*%\s*\)|\bin\s+%",
+    re.IGNORECASE,
 )
 
 
 def percent_unit(unit: str | None) -> bool:
     """The unit is a percentage or percentage points, so "5%" means 5."""
-    return bool(unit) and bool(_PERCENT_UNIT.search(unit))
+    return bool(unit) and "page" not in unit.lower() and bool(_PERCENT_UNIT.search(unit))
 
 
 def percent_question(question) -> bool:
@@ -255,7 +285,7 @@ def percent_question(question) -> bool:
     unit = (getattr(question, "unit_of_measure", None) or "").strip()
     if unit:
         return percent_unit(unit)
-    return percent_unit(getattr(question, "question_text", None))
+    return bool(_PERCENT_TEXT.search(getattr(question, "question_text", None) or ""))
 
 
 def _candidates(
