@@ -86,6 +86,7 @@ PREMORTEM = (
     "that case against your first reasoning and decide on your final probability; keep it if the case against is "
     'weak. The last thing you write is your final answer as: "Probability: ZZ%", 0-100'
 )
+FIRST_ANSWER_MARK = "--- First answer, before the pre-mortem (not parsed) ---"
 ARTICLES_HEADER = re.compile(r"^Wikipedia articles as they stood on .*:$", re.M)
 PORTAL_HEADER = re.compile(r"^News items from Wikipedia's Current events portal, .*:$", re.M)
 
@@ -162,6 +163,7 @@ def split_research(text: str, k: int, n: int = 3) -> str:
     """bin-split: draw k (0 to n-1) drops the articles and portal items whose index is k mod n, so each draw
     sees a different two thirds. A text with one article keeps it in every draw; anything not in the two
     standard sections (no research, other sources) is returned unchanged."""
+    k %= n
     m = ARTICLES_HEADER.search(text)
     if m is None:
         return text

@@ -443,12 +443,15 @@ def test_compare_binary_sign_and_pooling(monkeypatch, tmp_path):
     monkeypatch.setattr(score, "QUESTIONS", data)
     split = tmp_path / "split.json"
     split.write_text(json.dumps(round9.binary_split(qs)))
-    launch = "command: x\nforecaster: f\neffort: high\nquestions_sha256: s\n"
+    launches = {"ctl": "command: run.py --batch ctl --research wikipedia\nforecaster: f\nresearch: wikipedia\n"
+                        "questions_sha256: s\n",  # predates round 3: no effort line (ran at high)
+                "arm": "command: run.py --batch arm --research joined --sources ctl --arm bin-split\nforecaster: f\n"
+                       "research: joined\neffort: high (forecaster, claude --effort)\nquestions_sha256: s\n"}
 
     def batch(name, probs_for):
         d = tmp_path / "runs" / name
         d.mkdir(parents=True)
-        (d / "launch.txt").write_text(launch)
+        (d / "launch.txt").write_text(launches[name])
         rows = [{"id": q["id"], "k": k, "prediction": p} for q in qs for k, p in enumerate(probs_for(q))]
         (d / "predictions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
@@ -459,5 +462,68 @@ def test_compare_binary_sign_and_pooling(monkeypatch, tmp_path):
     res = round9.compare_binary("ctl", "arm", "screen", 1, 3, split_file=split)
     assert res["scored"] and res["used"] == 12 and res["clusters"] == 4
     assert res["log"]["mean_gain"] > 0 and res["brier"]["mean_gain"] > 0  # the better arm gains
-    worse = round9.compare_binary("arm", "ctl", "screen", 3, 1, split_file=split)
-    assert worse["log"]["mean_gain"] == pytest.approx(-res["log"]["mean_gain"])
+    (tmp_path / "runs" / "arm" / "launch.txt").write_text(launches["arm"].replace("--sources ctl", "--sources other"))
+    refused = round9.compare_binary("ctl", "arm", "screen", 1, 3, split_file=split)
+    assert refused["scored"] is False and "doesn't reuse ctl's stored research" in refused["why"]
+
+
+def test_binary_split_balances_mixed_source_clusters():
+    from backtest import round9
+
+    qs = []
+    for c in range(10):  # every cluster mixes sources, unevenly
+        for j in range(6):
+            src = "polymarket" if j < 3 + c % 3 else ("metaculus" if j % 2 else "manifold")
+            qs.append({"id": f"m{c}{j}", "group": f"g{c}", "resolution_date": f"2026-10-{10 + c}", "source": src,
+                       "outcome": "0"})
+    split = round9.binary_split(qs)
+    total = {src: sum(q["source"] == src for q in qs) for src in ("polymarket", "metaculus", "manifold")}
+    for src, n in total.items():
+        assert split["counts"]["screen"][src] + split["counts"]["confirm"][src] == n  # counts are real
+        assert abs(split["counts"]["screen"][src] - split["counts"]["confirm"][src]) <= 3
+
+
+def test_split_research_wraps_k():
+    assert prompts_r9.split_research(RESEARCH, 3) == prompts_r9.split_research(RESEARCH, 0)
+
+
+def test_premortem_keeps_the_first_answer_after_the_parsed_one(monkeypatch):
+    calls = []
+
+    async def invoke(self, prompt, *args, **kwargs):
+        calls.append(prompt)
+        return "First take. Probability: 20%" if len(calls) == 1 else "Second take. Probability: 30%"
+
+    async def fake_structure(text, *args, **kwargs):
+        from forecasting_tools.data_models.binary_report import BinaryPrediction
+
+        assert "First take" not in text  # the parser sees only the second answer
+        return BinaryPrediction(prediction_in_decimal=0.3)
+
+    monkeypatch.setattr(GeneralLlm, "invoke", invoke)
+    monkeypatch.setattr(main, "structure_output", fake_structure)
+    monkeypatch.setenv("PROMPT_ARM", "bin-premortem")
+    bot = ckai_bot.build_bot(publish=False, forecaster_models=["openrouter/test/model-a"])
+    result = asyncio.run(bot._run_forecast_on_binary(BinaryQuestion(**COMMON, question_text="Will it?"), "R."))
+    assert result.reasoning.index("Second take") < result.reasoning.index(prompts_r9.FIRST_ANSWER_MARK)
+    assert "First take. Probability: 20%" in result.reasoning
+
+
+@pytest.mark.parametrize(("key", "message"), [("Screen", "has no list under"), ("sha256", "has no list under"),
+                                              ("empty", "selects no questions")])
+def test_subset_errors(monkeypatch, tmp_path, capsys, key, message):
+    from backtest import run
+
+    data = tmp_path / "q.json"
+    data.write_text(json.dumps({"sha256": "x", "dataset_commit": "c", "freeze_from": "2026-08-01",
+                                "questions": [{"id": "a", "freeze_datetime": "2026-08-06T00:00:00+00:00"}]}))
+    subset = tmp_path / "split.json"
+    subset.write_text(json.dumps({"screen": ["a"], "empty": ["zz"], "sha256": "abc"}))
+    monkeypatch.setattr(sys, "argv", ["run.py", "--batch", "t", "--dataset", str(data), "--subset", f"{subset}:{key}"])
+    monkeypatch.setattr(run, "block_metaculus", lambda: None)
+    monkeypatch.setattr(run, "QUESTIONS", run.QUESTIONS)
+    monkeypatch.setattr(run, "RUNS", tmp_path / "runs")
+    with pytest.raises(SystemExit):
+        run.main()
+    assert message in capsys.readouterr().err
+    assert not (tmp_path / "runs" / "t").exists()

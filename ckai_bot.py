@@ -782,7 +782,9 @@ class CkaiBot(FallTemplateBot2026):
             import prompts_r9
 
             first = await self.get_llm("default", "llm").invoke(prompt)
-            prompt = prompts_r9.premortem_prompt(prompt, first)
+            result = await super()._binary_prompt_to_forecast(question, prompts_r9.premortem_prompt(prompt, first))
+            result.reasoning = f"{result.reasoning}\n\n{prompts_r9.FIRST_ANSWER_MARK}\n{first}"  # kept for analysis
+            return result
         return await super()._binary_prompt_to_forecast(question, prompt)
 
     def _apply_arm(self, kind: str, prompt: str, question) -> str:

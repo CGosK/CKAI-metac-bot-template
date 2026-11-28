@@ -314,17 +314,27 @@ def binary_split(questions: list[dict]) -> dict:
     members: dict[str, list[dict]] = defaultdict(list)
     for q in questions:
         members[groups[q["id"]]].append(q)
-    source_of = {c: Counter(q["source"] for q in qs).most_common(1)[0][0] for c, qs in members.items()}
+    makeup = {c: Counter(q["source"] for q in qs) for c, qs in members.items()}
     counts = {half: Counter() for half in ("screen", "confirm")}
     half_of: dict[str, str] = {}
-    for c in sorted(members, key=lambda c: hashlib.sha256(f"round9-binary|{c}".encode()).hexdigest()):
-        src = source_of[c]
-        half = "screen" if counts["screen"][src] <= counts["confirm"][src] else "confirm"
+
+    def imbalance(screen: Counter, confirm: Counter) -> int:
+        return sum(abs(screen[s] - confirm[s]) for s in set(screen) | set(confirm))
+
+    # Largest clusters first (ties in hash order); each goes to the half that leaves the per-source counts
+    # most even, by its real source makeup.
+    order = sorted(members, key=lambda c: (-len(members[c]),
+                                           hashlib.sha256(f"round9-binary|{c}".encode()).hexdigest()))
+    for c in order:
+        to_screen = imbalance(counts["screen"] + makeup[c], counts["confirm"])
+        to_confirm = imbalance(counts["screen"], counts["confirm"] + makeup[c])
+        half = "screen" if to_screen <= to_confirm else "confirm"
         half_of[c] = half
-        counts[half][src] += len(members[c])
+        counts[half] += makeup[c]
     ids = {half: sorted(q["id"] for c, qs in members.items() if half_of[c] == half for q in qs)
            for half in ("screen", "confirm")}
-    return {"rule": "whole clusters (score.clusters), hash order, balanced by source", "clusters": len(members),
+    return {"rule": "whole clusters (score.clusters), largest first, each to the half that keeps per-source "
+                    "counts most even", "clusters": len(members),
             "counts": {h: dict(c) for h, c in counts.items()}, **ids,
             "sha256": hashlib.sha256(json.dumps(ids, sort_keys=True).encode()).hexdigest()}
 
@@ -356,13 +366,25 @@ def compare_binary(control: str, arm: str, half: str, k_control: int, k_arm: int
               "arm_failure_share": len(a_missing) / len(qs) if qs else None}
     c_launch, a_launch = first_launch(control), first_launch(arm)
     problems = [f"{key} differs: {c_launch.get(key)!r} vs {a_launch.get(key)!r}"
-                for key in ("questions_sha256", "forecaster", "effort") if c_launch.get(key) != a_launch.get(key)]
+                for key in ("questions_sha256", "forecaster") if c_launch.get(key) != a_launch.get(key)]
+
+    def effort(lines: dict) -> str:  # batches from before round 3 have no effort line: they ran at high
+        return lines.get("effort", "high").split(" ")[0]
+
+    if effort(c_launch) != effort(a_launch):
+        problems.append(f"effort differs: {effort(c_launch)} vs {effort(a_launch)}")
+    if c_launch.get("research") == "wikipedia" and not (
+        a_launch.get("research") == "joined" and f"--sources {control}" in a_launch.get("command", "")
+    ):
+        problems.append(f"the arm doesn't reuse {control}'s stored research (--research joined --sources {control})")
     if problems:
         return {**result, "scored": False, "why": "; ".join(problems)}
     if result["arm_failure_share"] and result["arm_failure_share"] > FAIL_SHARE:
         return {**result, "scored": False, "why": f"parse failures {result['arm_failure_share']:.1%} > {FAIL_SHARE:.0%}"}
     common = [qid for qid in qs if qid not in c_missing and qid not in a_missing]
     groups = {qid: groups_all[qid] for qid in common}
+    if len(set(groups.values())) < 2:
+        return {**result, "scored": False, "why": "fewer than 2 clusters with both forecasts"}
     pc = {qid: statistics.median(c_rows[qid][:k_control]) for qid in common}
     pa = {qid: statistics.median(a_rows[qid][:k_arm]) for qid in common}
     y = {qid: int(float(qs[qid]["outcome"])) for qid in common}
@@ -384,8 +406,10 @@ def main() -> None:
     parser.add_argument("--arms", help="comma-separated batch names")
     parser.add_argument("--pool", choices=["median", "mean"], default=None)
     parser.add_argument("--half", choices=["screen", "confirm"], default="screen")
-    parser.add_argument("--k-control", type=int, default=1)
-    parser.add_argument("--k-arm", type=int, default=1)
+    parser.add_argument("--k-arm", type=int, default=1, help="score-binary: the arm's draws pooled (median)")
+    parser.add_argument("--k-control", type=int, default=None, help="score-binary: default the same as --k-arm")
+    parser.add_argument("--allow-unequal-k", action="store_true",
+                        help="score-binary: allow different k (the gain then includes pooling)")
     args = parser.parse_args()
     if args.step == "binary-split":
         if BINARY_SPLIT.exists():
@@ -398,6 +422,10 @@ def main() -> None:
     if args.step == "score-binary":
         if not (args.control and args.arms):
             parser.error("score-binary needs --control and --arms")
+        if args.k_control is None:
+            args.k_control = args.k_arm
+        if args.k_control != args.k_arm and not args.allow_unequal_k:
+            parser.error("--k-control and --k-arm differ: the gain would include pooling; add --allow-unequal-k")
         round5.OUT.mkdir(exist_ok=True)
         for arm in args.arms.split(","):
             result = compare_binary(args.control, arm, args.half, args.k_control, args.k_arm)

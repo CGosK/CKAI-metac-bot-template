@@ -770,8 +770,13 @@ def main() -> None:
         path, _, key = args.subset.rpartition(":")
         if not path or not Path(path).exists():
             parser.error("--subset needs FILE:KEY with an existing file")
-        wanted = set(json.loads(Path(path).read_text())[key])
+        listed = json.loads(Path(path).read_text()).get(key)
+        if not isinstance(listed, list):
+            parser.error(f"--subset: {path} has no list under {key!r}")
+        wanted = set(listed)
         chosen = [q for q in chosen if q["id"] in wanted]
+        if not chosen:
+            parser.error(f"--subset {args.subset} selects no questions")
     if args.data_block:
         if not all("series_id" in q and "freeze_value" in q for q in chosen):
             parser.error("--data-block needs round-5 dataset items (backtest.fetch --datasets)")
