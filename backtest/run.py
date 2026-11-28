@@ -599,8 +599,13 @@ async def run_batch(
                 print(f"research failed {q['id']}", flush=True)
                 return
             for k in missing_ks(have_ks.get(q["id"], set()), predictions):
+                draw = research
+                if os.environ.get("PROMPT_ARM") == "bin-split":  # round 9: each draw drops a different third
+                    from prompts_r9 import split_research
+
+                    draw = split_research(research, k)
                 try:
-                    row = await forecast_one(bot, q, k, research)
+                    row = await forecast_one(bot, q, k, draw)
                 except stops:
                     raise
                 except Exception as exc:  # a failed call or parse: record it and go on

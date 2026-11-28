@@ -344,3 +344,64 @@ def test_compare_means_are_cluster_means_with_uneven_clusters(monkeypatch, tmp_p
     arm = round9.compare("multiple_choice", "screen", "ctl", ["arm"], outcomes=outcomes)["arms"]["arm"]
     per_cluster = [round9.sn.mc_baseline([v, (1 - v) / 3, (1 - v) / 3, (1 - v) / 3], 0) for v in (0.9, 0.3, 0.3, 0.3)]
     assert arm["arm_mean"] == pytest.approx(sum(per_cluster) / 4)  # one item in the first cluster, six in the others
+
+
+# ---- binary arms: pre-mortem and research split ---------------------------------------
+
+RESEARCH = (
+    "Wikipedia articles as they stood on 2026-09-23:\n\n"
+    "### A\nalpha text\n\n### B\nbeta text\n\n### C\ngamma text\n\n### D\ndelta text\n\n"
+    "News items from Wikipedia's Current events portal, 2026-07-25 to 2026-09-23:\n"
+    "- 2026-09-01: one\n- 2026-09-02: two\n- 2026-09-03: three\n"
+)
+
+
+def test_split_research_drops_a_different_third_per_draw():
+    seen = []
+    for k in range(3):
+        out = prompts_r9.split_research(RESEARCH, k)
+        arts = [a for a in "ABCD" if f"### {a}\n" in out]
+        items = [w for w in ("one", "two", "three") if f": {w}" in out]
+        seen.append((arts, items))
+        assert out.startswith("Wikipedia articles as they stood on 2026-09-23:")
+        assert "News items from Wikipedia's Current events portal" in out
+    assert seen == [(["B", "C"], ["two", "three"]), (["A", "C", "D"], ["one", "three"]),
+                    (["A", "B", "D"], ["one", "two"])]
+
+
+def test_split_research_keeps_a_single_article_and_other_text():
+    one = "Wikipedia articles as they stood on 2026-09-23:\n\n### Only\ntext\n"
+    assert prompts_r9.split_research(one, 0) == one
+    assert prompts_r9.split_research("No articles were found.", 1) == "No articles were found."
+    assert prompts_r9.split_research("", 2) == ""
+
+
+def test_premortem_makes_a_second_call_that_sees_the_first(monkeypatch):
+    calls = []
+
+    async def invoke(self, prompt, *args, **kwargs):
+        calls.append(prompt)
+        return "First take. Probability: 20%" if len(calls) == 1 else "On reflection. Probability: 30%"
+
+    monkeypatch.setattr(GeneralLlm, "invoke", invoke)
+
+    async def fake_structure(*args, **kwargs):
+        from forecasting_tools.data_models.binary_report import BinaryPrediction
+
+        return BinaryPrediction(prediction_in_decimal=0.3)
+
+    monkeypatch.setattr(main, "structure_output", fake_structure)
+    monkeypatch.setenv("PROMPT_ARM", "bin-premortem")
+    bot = ckai_bot.build_bot(publish=False, forecaster_models=["openrouter/test/model-a"])
+    q = BinaryQuestion(**COMMON, question_text="Will it happen?")
+    result = asyncio.run(bot._run_forecast_on_binary(q, "Research."))
+    assert len(calls) == 2
+    assert calls[1].startswith(calls[0].rstrip()) and "Your first answer:\nFirst take. Probability: 20%" in calls[1]
+    assert calls[1].rstrip().endswith('"Probability: ZZ%", 0-100')
+    assert result.prediction_value == pytest.approx(0.3)
+
+
+def test_binary_arms_leave_the_prompt_alone(monkeypatch):
+    p = template_prompt("binary", BinaryQuestion(**COMMON, question_text="Will it?"), monkeypatch)
+    for arm in ("bin-premortem", "bin-split"):
+        assert prompts_r9.apply(arm, "binary", p, None) == p

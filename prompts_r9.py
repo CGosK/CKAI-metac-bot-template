@@ -16,6 +16,11 @@ Arms:
 - num-logscore: numeric; a paragraph on how the forecast is scored.
 - mc-noquo: multiple choice; the "extra weight on the status quo outcome" clause removed.
 - mc-logscore: multiple choice; a paragraph on how the forecast is scored.
+- bin-premortem: binary; after the template answer, a second call sees it, argues
+  why it could be wrong, and gives the final probability (the bot does this).
+- bin-split: binary; the prompt is unchanged, but each of 3 draws drops a different
+  third of the stored Wikipedia articles and Current events items (the backtest
+  runner does this with split_research).
 """
 
 from __future__ import annotations
@@ -70,7 +75,19 @@ ARMS = {
     "num-logscore": "numeric",
     "mc-noquo": "multiple_choice",
     "mc-logscore": "multiple_choice",
+    "bin-premortem": "binary",
+    "bin-split": "binary",
 }
+PREMORTEM = (
+    "Above is the forecasting task, and below is the answer you gave to it.\n\n"
+    "Your first answer:\n{first}\n\n"
+    "Now argue against that answer: write the strongest case that it is wrong, in either direction (the "
+    "considerations it missed or under-weighted, and how the question could resolve the other way). Then weigh "
+    "that case against your first reasoning and decide on your final probability; keep it if the case against is "
+    'weak. The last thing you write is your final answer as: "Probability: ZZ%", 0-100'
+)
+ARTICLES_HEADER = re.compile(r"^Wikipedia articles as they stood on .*:$", re.M)
+PORTAL_HEADER = re.compile(r"^News items from Wikipedia's Current events portal, .*:$", re.M)
 
 
 class ArmError(ValueError):
@@ -131,4 +148,34 @@ def apply(arm: str, kind: str, prompt: str, question=None) -> str:
         return _replace_once(prompt, MC_STATUS_QUO, MC_NO_STATUS_QUO, arm)
     if arm == "mc-logscore":
         return _insert_before(prompt, MC_LAST, MC_SCORING, arm)
+    if arm in ("bin-premortem", "bin-split"):
+        return prompt  # the bot (premortem) or the runner (split) does the work
     raise ArmError(f"arm {arm} has no edit")  # pragma: no cover
+
+
+def premortem_prompt(prompt: str, first: str) -> str:
+    """bin-premortem's second call: the task, the first answer, then the case against it."""
+    return prompt.rstrip() + "\n\n" + PREMORTEM.format(first=first.strip())
+
+
+def split_research(text: str, k: int, n: int = 3) -> str:
+    """bin-split: draw k (0 to n-1) drops the articles and portal items whose index is k mod n, so each draw
+    sees a different two thirds. A text with one article keeps it in every draw; anything not in the two
+    standard sections (no research, other sources) is returned unchanged."""
+    m = ARTICLES_HEADER.search(text)
+    if m is None:
+        return text
+    head, body = text[: m.end()], text[m.end():]
+    portal = PORTAL_HEADER.search(body)
+    articles_part, portal_part = (body[: portal.start()], body[portal.start():]) if portal else (body, "")
+    chunks = re.split(r"(?m)^(?=### )", articles_part)
+    lead, articles = chunks[0], chunks[1:]
+    if len(articles) > 1:
+        articles = [a for i, a in enumerate(articles) if i % n != k]
+    out = head + lead + "".join(articles)
+    if portal_part:
+        p_head, *items = re.split(r"(?m)^(?=- \d{4}-\d\d-\d\d: )", portal_part)
+        if len(items) > 1:
+            items = [it for i, it in enumerate(items) if i % n != k]
+        out = out.rstrip("\n") + "\n\n" + p_head + "".join(items)
+    return out

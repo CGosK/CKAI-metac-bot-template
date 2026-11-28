@@ -778,6 +778,11 @@ class CkaiBot(FallTemplateBot2026):
         if self._reverse_binary:
             prompt = reverse_wrap(prompt)
         prompt = self._apply_arm("binary", prompt, question)
+        if self._prompt_arm == "bin-premortem":  # round 9: a second call argues against the first answer
+            import prompts_r9
+
+            first = await self.get_llm("default", "llm").invoke(prompt)
+            prompt = prompts_r9.premortem_prompt(prompt, first)
         return await super()._binary_prompt_to_forecast(question, prompt)
 
     def _apply_arm(self, kind: str, prompt: str, question) -> str:
