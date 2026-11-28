@@ -4,7 +4,11 @@ Guards for multiple-choice and numeric forecasts (no model calls here).
 G1, multiple choice: match parsed option names to the question's options on a
 normalised key, require each option once, and rescale probability sums between
 0.90 and 1.10 (0.99 to 1.01 is left to the library) instead of letting the
-library reject the whole prediction.
+library reject the whole prediction. When the forecaster ends with the
+template's own "Option_A: p" ... "Option_N: p" lines, they are read in question
+order without the LLM parser (a dry run on closed questions: 104 of 120
+multiple-choice forecasts ended that way, and the parser lost 9 of them by
+refusing to map the letters or disagreeing between its two samples).
 
 G2, numeric units: compare the parser's percentiles with the forecaster's own
 "Percentile NN: value" lines (the "2.4 million parsed as 2.4" slip, or a
@@ -98,6 +102,36 @@ def match_options(parsed: Sequence[PredictedOption], options: Sequence[str]) -> 
     if missing:
         raise ValueError(f"Parsed options miss {missing}")
     return [PredictedOption(option_name=o, probability=found[o]) for o in options]
+
+
+# "Option_A: 0.36", "**Option B:** 36%", "- Option_C (Anthropic): 0.2": the template asks the
+# forecaster for its final probabilities in question order as Option_A to Option_N.
+_LABEL_LINE = re.compile(
+    r"^\s*(?:[-*\u2022]\s*)?\**\s*Option[_ ]?([A-Z])\b\s*(?:\([^)\n]*\))?\s*\**\s*[:=]\s*\**\s*"
+    r"(\d+(?:\.\d+)?|\.\d+)\s*(%)?\s*\**\s*$",
+    re.IGNORECASE,
+)
+
+
+def read_option_labels(text: str, options: Sequence[str]) -> list[PredictedOption] | None:
+    """The forecaster's final "Option_A: p" ... "Option_N: p" lines, read in question
+    order, which is the order the template's prompt gives them in. Only when the text
+    ends with exactly one such line per option, A to N in order, and the line before
+    them isn't another; otherwise None and the LLM parser reads the text. Values are
+    percent if any carries % or is above 1."""
+    n = len(options)
+    if not 2 <= n <= 26:
+        return None
+    lines = [line for line in str(text).strip().splitlines() if line.strip()]
+    if len(lines) < n or (len(lines) > n and _LABEL_LINE.match(lines[-n - 1])):
+        return None
+    matches = [_LABEL_LINE.match(line) for line in lines[-n:]]
+    if not all(matches) or [m.group(1).upper() for m in matches] != [chr(65 + i) for i in range(n)]:
+        return None
+    values = [float(m.group(2)) for m in matches]
+    if any(m.group(3) for m in matches) or max(values) > 1:
+        values = [v / 100 for v in values]
+    return [PredictedOption(option_name=str(o), probability=v) for o, v in zip(options, values)]
 
 
 def build_option_list(

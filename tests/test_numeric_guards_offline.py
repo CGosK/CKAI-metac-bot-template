@@ -746,3 +746,80 @@ def test_g2_log_scaled_percent_unit_small_range():
     written = [0.05, 0.1, 0.2, 0.3, 0.5, 0.8]
     assert ng.units_mismatch(pct([v / 100 for v in written]), percentile_text(written, "%"), q)
     assert ng.units_mismatch(pct(written), percentile_text(written, "%"), q) is None
+
+
+# ---- G1: the template's own "Option_A: p" lines (found by the closed-question drill) -----
+
+
+def labels(*lines, before="I weigh the options.\n\n"):
+    return before + "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (labels("Option_A: 0.6", "Option_B: 0.1", "Option_C: 0.3"), [0.6, 0.1, 0.3]),
+        (labels("**Option_A:** 60%", "**Option_B:** 10%", "**Option_C:** 30%"), [0.6, 0.1, 0.3]),
+        (labels("- Option A (Red): 60", "- Option B (Blue): 10", "- Option C (Green): 30"), [0.6, 0.1, 0.3]),
+        (labels("Option_A (45): 0.08", "Option_B (46): .5", "Option_C (≥50): 0.42"), [0.08, 0.5, 0.42]),
+        (labels("Option_A: 0.6", "Option_B: 0.1", "Option_C: 0.3") + "\n\n\n", [0.6, 0.1, 0.3]),
+        (labels("option_a: 1", "option_b: 0", "option_c: 0"), [1.0, 0.0, 0.0]),
+    ],
+)
+def test_read_option_labels(text, expected):
+    got = ng.read_option_labels(text, OPTIONS)
+    assert [p.option_name for p in got] == OPTIONS
+    assert [p.probability for p in got] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        labels("Option_A: 0.6", "Option_C: 0.3", "Option_B: 0.1"),  # out of order
+        labels("Option_A: 0.6", "Option_B: 0.4"),  # one short
+        labels("Option_A: 0.5", "Option_B: 0.1", "Option_C: 0.2", "Option_D: 0.2"),  # more labels than options
+        labels("Option_D: 0.1", "Option_A: 0.5", "Option_B: 0.2", "Option_C: 0.2"),  # a stray label before the block
+        labels("Option_A: 0.6", "Option_B: 0.1", "Option_C: 0.3", "On reflection: Red 50%, Blue 20%, Green 30%."),
+        labels("Option_A: 0.6 (most likely)", "Option_B: 0.1", "Option_C: 0.3"),  # trailing words
+        labels("Red: 0.6", "Blue – dark: 0.1", "Green: 0.3"),  # names: the parser's job
+        "",
+    ],
+)
+def test_read_option_labels_declines(text):
+    assert ng.read_option_labels(text, OPTIONS) is None
+
+
+def test_read_option_labels_needs_two_to_26_options():
+    assert ng.read_option_labels("Option_A: 1", ["Only"]) is None
+    many = [f"o{i}" for i in range(27)]
+    assert ng.read_option_labels("\n".join(f"Option_{chr(65 + i)}: 0.01" for i in range(26)), many) is None
+
+
+def test_mc_override_reads_labels_without_the_parser(monkeypatch):
+    bot = make_bot()
+    fake_reasoning(monkeypatch, labels("Option_A: 0.6", "Option_B: 0.1", "Option_C: 0.3"))
+    capture = Capture([])
+    monkeypatch.setattr(main, "structure_output", capture)
+    result = asyncio.run(bot._multiple_choice_prompt_to_forecast(mc_question(), "PROMPT"))
+    assert capture.calls == []
+    got = result.prediction_value.predicted_options
+    assert [o.option_name for o in got] == OPTIONS
+    assert [o.probability for o in got] == pytest.approx([0.6, 0.1, 0.3])
+
+
+def test_mc_override_rescales_labels_near_one(monkeypatch):
+    bot = make_bot()
+    fake_reasoning(monkeypatch, labels("Option_A: 57%", "Option_B: 10%", "Option_C: 28%"))
+    monkeypatch.setattr(main, "structure_output", Capture([]))
+    result = asyncio.run(bot._multiple_choice_prompt_to_forecast(mc_question(), "PROMPT"))
+    assert sum(o.probability for o in result.prediction_value.predicted_options) == pytest.approx(1.0)
+
+
+def test_mc_override_falls_back_to_the_parser_when_labels_dont_sum(monkeypatch):
+    bot = make_bot()
+    fake_reasoning(monkeypatch, labels("Option_A: 0.9", "Option_B: 0.4", "Option_C: 0.3"))
+    capture = Capture([[po("Red", 0.5), po("Blue – dark", 0.3), po("Green", 0.2)]])
+    monkeypatch.setattr(main, "structure_output", capture)
+    result = asyncio.run(bot._multiple_choice_prompt_to_forecast(mc_question(), "PROMPT"))
+    assert len(capture.calls) == 1
+    assert [o.probability for o in result.prediction_value.predicted_options] == pytest.approx([0.5, 0.3, 0.2])

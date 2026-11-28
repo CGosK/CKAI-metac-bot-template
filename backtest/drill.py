@@ -131,6 +131,8 @@ def summary(batch: str) -> dict:
         # Warning lines only: the error text is repeated in later summaries and banners.
         "G1 re-parse": r"Guard G1: (" + URL + r"): .*; re-parsing\.$",
         "G1 rescaled": r"Guard G1: option probabilities for (" + URL + r") summed to",
+        "G1 read Option_ lines": r"Guard G1: read the Option_ lines for (" + URL + r") in question order",
+        "G1 Option_ lines unusable": r"Guard G1: the Option_ lines for (" + URL + r") don't make a forecast",
         "G2 flag": r"Guard G2: units mismatch suspected for (" + URL + r"): .*; re-parsing\.$",
         "G2 fixed by re-parse": r"Guard G2: the re-parse for (" + URL + r") fixed",
         "Wikipedia failed": r"Wikipedia research failed for (" + URL + r")",

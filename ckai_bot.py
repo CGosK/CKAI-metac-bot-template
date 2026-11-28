@@ -790,6 +790,22 @@ class CkaiBot(FallTemplateBot2026):
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
 
+        labelled = numeric_guards.read_option_labels(reasoning, question.options)
+        if labelled is not None:
+            try:
+                predicted_option_list, rescaled_from = numeric_guards.build_option_list(labelled, question.options)
+            except ValueError as exc:
+                logger.warning(f"Guard G1: the Option_ lines for {question.page_url} don't make a forecast ({exc}); parsing.")
+            else:
+                logger.info(f"Guard G1: read the Option_ lines for {question.page_url} in question order.")
+                if rescaled_from is not None:
+                    logger.warning(
+                        f"Guard G1: option probabilities for {question.page_url} summed to {rescaled_from:.3f}; "
+                        "rescaled to 1."
+                    )
+                logger.info(f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}.")
+                return ReasonedPrediction(prediction_value=predicted_option_list, reasoning=reasoning)
+
         async def parse(instructions: str) -> list[PredictedOption]:
             return await main.structure_output(
                 text_to_structure=reasoning,
