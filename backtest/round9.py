@@ -304,15 +304,107 @@ def compare(kind: str, split: str, control: str, arms: list[str], pool: str | No
     return result
 
 
+BINARY_SPLIT = DATA / "round9-binary-split.json"
+
+
+def binary_split(questions: list[dict]) -> dict:
+    """Whole clusters (score.clusters) to screen or confirm, balanced within each source: clusters in hash
+    order, each to the half with fewer of that source's questions so far."""
+    groups = score.clusters(questions)
+    members: dict[str, list[dict]] = defaultdict(list)
+    for q in questions:
+        members[groups[q["id"]]].append(q)
+    source_of = {c: Counter(q["source"] for q in qs).most_common(1)[0][0] for c, qs in members.items()}
+    counts = {half: Counter() for half in ("screen", "confirm")}
+    half_of: dict[str, str] = {}
+    for c in sorted(members, key=lambda c: hashlib.sha256(f"round9-binary|{c}".encode()).hexdigest()):
+        src = source_of[c]
+        half = "screen" if counts["screen"][src] <= counts["confirm"][src] else "confirm"
+        half_of[c] = half
+        counts[half][src] += len(members[c])
+    ids = {half: sorted(q["id"] for c, qs in members.items() if half_of[c] == half for q in qs)
+           for half in ("screen", "confirm")}
+    return {"rule": "whole clusters (score.clusters), hash order, balanced by source", "clusters": len(members),
+            "counts": {h: dict(c) for h, c in counts.items()}, **ids,
+            "sha256": hashlib.sha256(json.dumps(ids, sort_keys=True).encode()).hexdigest()}
+
+
+def binary_rows(batch: str, k_max: int | None = None) -> dict[str, list[float]]:
+    out: dict[str, list[tuple[int, float]]] = defaultdict(list)
+    for line in (score.RUNS / batch / "predictions.jsonl").read_text().splitlines():
+        r = json.loads(line)
+        if r.get("prediction") is not None and (k_max is None or int(r["k"]) < k_max):
+            out[r["id"]].append((int(r["k"]), float(r["prediction"])))
+    return {qid: [p for _, p in sorted(v)] for qid, v in out.items()}
+
+
+def compare_binary(control: str, arm: str, half: str, k_control: int, k_arm: int,
+                   split_file: Path = BINARY_SPLIT) -> dict:
+    """The arm (median of its first k_arm draws, as the live bot pools) paired with the control (median of its
+    first k_control draws) on one half of the split; log-score and Brier gains (arm better is positive), cluster
+    t-test over score.clusters."""
+    meta = json.loads(score.QUESTIONS.read_text())
+    questions = meta["questions"] if isinstance(meta, dict) else meta
+    wanted = set(json.loads(split_file.read_text())[half])
+    qs = {q["id"]: q for q in questions if q["id"] in wanted}
+    groups_all = score.clusters(questions)
+    c_rows, a_rows = binary_rows(control, k_control), binary_rows(arm, k_arm)
+    c_missing = sorted(qid for qid in qs if len(c_rows.get(qid, [])) < k_control)
+    a_missing = sorted(qid for qid in qs if len(a_rows.get(qid, [])) < k_arm)
+    result = {"control": control, "arm": arm, "half": half, "k_control": k_control, "k_arm": k_arm,
+              "items": len(qs), "control_missing": c_missing, "arm_missing": a_missing,
+              "arm_failure_share": len(a_missing) / len(qs) if qs else None}
+    c_launch, a_launch = first_launch(control), first_launch(arm)
+    problems = [f"{key} differs: {c_launch.get(key)!r} vs {a_launch.get(key)!r}"
+                for key in ("questions_sha256", "forecaster", "effort") if c_launch.get(key) != a_launch.get(key)]
+    if problems:
+        return {**result, "scored": False, "why": "; ".join(problems)}
+    if result["arm_failure_share"] and result["arm_failure_share"] > FAIL_SHARE:
+        return {**result, "scored": False, "why": f"parse failures {result['arm_failure_share']:.1%} > {FAIL_SHARE:.0%}"}
+    common = [qid for qid in qs if qid not in c_missing and qid not in a_missing]
+    groups = {qid: groups_all[qid] for qid in common}
+    pc = {qid: statistics.median(c_rows[qid][:k_control]) for qid in common}
+    pa = {qid: statistics.median(a_rows[qid][:k_arm]) for qid in common}
+    y = {qid: int(float(qs[qid]["outcome"])) for qid in common}
+    # score.log_score is a loss (-log p): the gain is the control's loss minus the arm's
+    log_gain = {qid: score.log_score(pc[qid], y[qid]) - score.log_score(pa[qid], y[qid]) for qid in common}
+    brier_gain = {qid: score.brier(pc[qid], y[qid]) - score.brier(pa[qid], y[qid]) for qid in common}
+    return {**result, "scored": True, "used": len(common), "clusters": len(set(groups.values())),
+            "log": paired(log_gain, groups), "brier": paired(brier_gain, groups),
+            "brier_control": statistics.fmean(score.brier(pc[q], y[q]) for q in common),
+            "brier_arm": statistics.fmean(score.brier(pa[q], y[q]) for q in common)}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("step", choices=["build", "resolve", "score"])
+    parser.add_argument("step", choices=["build", "resolve", "score", "binary-split", "score-binary"])
     parser.add_argument("--kind", choices=["numeric", "multiple_choice"])
     parser.add_argument("--split", choices=["screen", "confirm", "all"], default="screen")
     parser.add_argument("--control")
     parser.add_argument("--arms", help="comma-separated batch names")
     parser.add_argument("--pool", choices=["median", "mean"], default=None)
+    parser.add_argument("--half", choices=["screen", "confirm"], default="screen")
+    parser.add_argument("--k-control", type=int, default=1)
+    parser.add_argument("--k-arm", type=int, default=1)
     args = parser.parse_args()
+    if args.step == "binary-split":
+        if BINARY_SPLIT.exists():
+            sys.exit(f"{BINARY_SPLIT} exists; it is never overwritten.")
+        meta = json.loads(score.QUESTIONS.read_text())
+        result = binary_split(meta["questions"] if isinstance(meta, dict) else meta)
+        BINARY_SPLIT.write_text(json.dumps(result, indent=1))
+        print(json.dumps({k: result[k] for k in ("clusters", "counts", "sha256")}, indent=1))
+        return
+    if args.step == "score-binary":
+        if not (args.control and args.arms):
+            parser.error("score-binary needs --control and --arms")
+        round5.OUT.mkdir(exist_ok=True)
+        for arm in args.arms.split(","):
+            result = compare_binary(args.control, arm, args.half, args.k_control, args.k_arm)
+            path = round5.OUT / f"round9-binary-{args.half}-{args.control}-vs-{arm}.json"
+            path.write_text(json.dumps(result, indent=1, default=str))
+            print(json.dumps({k: v for k, v in result.items() if not k.endswith("_missing")}, indent=1, default=str))
+        return
     if args.step == "score":
         if not (args.kind and args.control and args.arms):
             parser.error("score needs --kind, --control and --arms")

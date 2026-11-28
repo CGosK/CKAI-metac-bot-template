@@ -244,6 +244,8 @@ def write_launch(batch_dir: Path, meta: dict, args: argparse.Namespace) -> None:
         "prompt_arm": getattr(args, "arm", None) or "unused",
         "prompts_r9_sha256": _sha256(ROOT / "prompts_r9.py") if getattr(args, "arm", None) is not None else "unused",
         "roles": "primary only (round 9: backups are never scored)" if meta.get("round") == 9 else "all",
+        "subset": (f"{args.subset} sha256 {_sha256(Path(args.subset.rpartition(':')[0]))}"
+                   if getattr(args, "subset", None) else "unused"),
         "start": args.start,
         "limit": args.limit,
         "parallel": args.parallel,
@@ -331,6 +333,10 @@ def check_resume_settings(first_launch: str, args: argparse.Namespace) -> str | 
         return "--data-block differs from this batch's first launch."
     if args.data_block and lines.get("data_research_sha256") != _sha256(ROOT / "data_research.py"):
         return "data_research.py changed since this batch's first launch."
+    subset = getattr(args, "subset", None)
+    want_subset = f"{subset} sha256 {_sha256(Path(subset.rpartition(':')[0]))}" if subset else "unused"
+    if lines.get("subset", "unused") != want_subset:
+        return "--subset (or its file) differs from this batch's first launch."
     if lines.get("prompt_arm", "unused") != (getattr(args, "arm", None) or "unused"):
         return "--arm differs from this batch's first launch."
     if getattr(args, "arm", None) is not None and lines.get("prompts_r9_sha256") != _sha256(ROOT / "prompts_r9.py"):
@@ -689,6 +695,8 @@ def main() -> None:
                         help="binary prompt: the template's or prompts_v2.py")
     parser.add_argument("--evidence", action="store_true", help="add the round-4 evidence-and-window step")
     parser.add_argument("--arm", default=None, help="round 9: a prompt arm from prompts_r9.py (template = control)")
+    parser.add_argument("--subset", default=None, metavar="FILE:KEY",
+                        help="round 9: only the question ids listed under KEY in the JSON FILE (e.g. the binary split)")
     parser.add_argument("--reverse", action="store_true",
                         help="ask for P(No) (round 4, X1); predictions are P(No), combined later")
     parser.add_argument("--data-block", choices=DATA_BLOCKS, default=None,
@@ -758,6 +766,12 @@ def main() -> None:
         chosen = [q for q in chosen if q["freeze_datetime"][:10] in days]
     if args.question_type:
         chosen = [q for q in chosen if q.get("question_type", "binary") == args.question_type]
+    if args.subset:
+        path, _, key = args.subset.rpartition(":")
+        if not path or not Path(path).exists():
+            parser.error("--subset needs FILE:KEY with an existing file")
+        wanted = set(json.loads(Path(path).read_text())[key])
+        chosen = [q for q in chosen if q["id"] in wanted]
     if args.data_block:
         if not all("series_id" in q and "freeze_value" in q for q in chosen):
             parser.error("--data-block needs round-5 dataset items (backtest.fetch --datasets)")

@@ -405,3 +405,59 @@ def test_binary_arms_leave_the_prompt_alone(monkeypatch):
     p = template_prompt("binary", BinaryQuestion(**COMMON, question_text="Will it?"), monkeypatch)
     for arm in ("bin-premortem", "bin-split"):
         assert prompts_r9.apply(arm, "binary", p, None) == p
+
+
+# ---- binary split and scoring ----------------------------------------------------------
+
+
+def binary_questions():
+    qs = []
+    for c in range(8):
+        for j in range(3):
+            qs.append({"id": f"b{c}{j}", "group": f"g{c}", "resolution_date": f"2026-09-{10 + c}",
+                       "source": "polymarket" if c % 2 else "metaculus", "outcome": "1" if j else "0"})
+    return qs
+
+
+def test_binary_split_keeps_clusters_whole_and_balances_sources():
+    from backtest import round9
+
+    qs = binary_questions()
+    split = round9.binary_split(qs)
+    assert sorted(split["screen"] + split["confirm"]) == sorted(q["id"] for q in qs)
+    for c in range(8):
+        ids = {f"b{c}{j}" for j in range(3)}
+        assert ids <= set(split["screen"]) or ids <= set(split["confirm"])  # whole clusters
+    for src in ("polymarket", "metaculus"):
+        assert split["counts"]["screen"][src] == split["counts"]["confirm"][src] == 6
+    assert round9.binary_split(qs)["sha256"] == split["sha256"]
+
+
+def test_compare_binary_sign_and_pooling(monkeypatch, tmp_path):
+    from backtest import round9, score
+
+    qs = binary_questions()
+    monkeypatch.setattr(score, "RUNS", tmp_path / "runs")
+    data = tmp_path / "questions.json"
+    data.write_text(json.dumps({"questions": qs}))
+    monkeypatch.setattr(score, "QUESTIONS", data)
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps(round9.binary_split(qs)))
+    launch = "command: x\nforecaster: f\neffort: high\nquestions_sha256: s\n"
+
+    def batch(name, probs_for):
+        d = tmp_path / "runs" / name
+        d.mkdir(parents=True)
+        (d / "launch.txt").write_text(launch)
+        rows = [{"id": q["id"], "k": k, "prediction": p} for q in qs for k, p in enumerate(probs_for(q))]
+        (d / "predictions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    # control: 0.5 always; arm: closer to the outcome, varying by cluster; median of 3 draws
+    batch("ctl", lambda q: [0.5, 0.5, 0.5])
+    batch("arm", lambda q: [0.6 + 0.02 * int(q["id"][1]), 0.0, 0.99] if q["outcome"] == "1"
+          else [0.4 - 0.02 * int(q["id"][1]), 0.01, 1.0])
+    res = round9.compare_binary("ctl", "arm", "screen", 1, 3, split_file=split)
+    assert res["scored"] and res["used"] == 12 and res["clusters"] == 4
+    assert res["log"]["mean_gain"] > 0 and res["brier"]["mean_gain"] > 0  # the better arm gains
+    worse = round9.compare_binary("arm", "ctl", "screen", 3, 1, split_file=split)
+    assert worse["log"]["mean_gain"] == pytest.approx(-res["log"]["mean_gain"])
