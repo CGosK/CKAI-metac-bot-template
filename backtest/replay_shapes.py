@@ -177,7 +177,7 @@ def formats(values: list[float], q) -> dict[str, list[tuple[str, float, float | 
     # What "%" means follows the unit: a percentage unit means the number as written; otherwise a
     # range within +-1.5 is a fraction, and a 0-to-100 range is percent. Other ranges are ambiguous
     # (a ratio on -2..2 written as "-2%"), so no percent text is generated for them.
-    pct = numeric_guards.percent_unit(unit)
+    pct = numeric_guards.percent_question(q)
     small = max(abs(lower), abs(upper)) <= 1.5
     if pct or (lower >= 0 and upper <= 100 and not small):
         out["percent"] = [(f"{_sig(v, 4):g}%", _sig(v, 4), _sig(v, 4) / 100) for v in values]

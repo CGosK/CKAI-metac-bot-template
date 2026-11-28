@@ -472,3 +472,22 @@ def test_replay_percent_ground_truth_follows_the_unit():
     assert rs.formats([0.3], q(-1, 1, None))["percent of a fraction"] == [("30%", 0.3, 30.0)]
     seats = rs.formats([6.0], q(-15, 15, "seats"))
     assert "percent" not in seats and "percent of a fraction" not in seats
+
+
+def test_drill_summary_counts_drops_inside_a_lost_questions_nested_error(monkeypatch, tmp_path):
+    from backtest import drill
+
+    monkeypatch.setattr(drill, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(drill, "OUT", tmp_path / "out")
+    folder = tmp_path / "runs" / "d"
+    folder.mkdir(parents=True)
+    nested = ("RuntimeError: Expected at least 1.5 successful predictions, but only got 0. Errors encountered: "
+              "['Guard G2: units mismatch suspected for u: x', 'Guard G2: units mismatch suspected for u: y', "
+              "'Guard G1: still failing after the re-parse for u: z']")
+    rows = [{"url": "https://www.metaculus.com/questions/5", "question_id": 5, "type": "NumericQuestion",
+             "lost": True, "error": nested}]
+    (folder / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    report = drill.summary("d")
+    t = report["by_type"]["NumericQuestion"]
+    assert t["predictions dropped by G2 after re-parse"] == 2
+    assert t["predictions dropped by G1 after re-parse"] == 1

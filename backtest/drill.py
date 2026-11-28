@@ -44,6 +44,7 @@ SETTINGS = (
 )
 URL = r"https://www\.metaculus\.com/questions/\d+/?"
 G2_FAILED = "Guard G2: units mismatch suspected"  # in a prediction's error after the re-parse failed
+G1_FAILED = "Guard G1: still failing after the re-parse"
 
 
 def _rel(path: Path) -> str:
@@ -111,6 +112,9 @@ def summary(batch: str) -> dict:
         dropped = sum(e.count(G2_FAILED) for e in [r.get("error", ""), *r.get("errors", [])])
         if dropped:
             t["predictions dropped by G2 after re-parse"] += dropped
+        dropped_g1 = sum(e.count(G1_FAILED) for e in [r.get("error", ""), *r.get("errors", [])])
+        if dropped_g1:
+            t["predictions dropped by G1 after re-parse"] += dropped_g1
         if r["lost"]:
             t["lost"] += 1
             lost.append({"url": r["url"], "type": r["type"], "error": r["error"][:600]})

@@ -551,7 +551,7 @@ def test_mc_override_reparses_once_then_raises(monkeypatch):
     assert len(capture.calls) == 2 and "exactly once" in capture.calls[1]["instructions"]
     assert [o.option_name for o in result.prediction_value.predicted_options] == OPTIONS
     monkeypatch.setattr(main, "structure_output", Capture([missing]))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Guard G1: still failing after the re-parse"):
         asyncio.run(bot._multiple_choice_prompt_to_forecast(mc_question(), "PROMPT"))
 
 
@@ -687,3 +687,62 @@ def test_reparse_percent_wording_follows_the_unit():
     assert "'5%' is 0.05" in ng.reparse_instructions(numeric_q(upper_bound=1, lower_bound=0, unit_of_measure=None))
     ratio = ng.reparse_instructions(numeric_q(**RATIO))
     assert "'5%' is 0.05" not in ratio and "when the range runs 0 to 100" in ratio
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["%", "percent", "Percent", "per cent", "percentage", "Percentage points", "percentage point", "pp", "p.p.",
+     "p. p.", "ppt", "ppts", "pct", "% of GDP", "GDP growth (%)", "monthly percent change"],
+)
+def test_percent_unit_matches(unit):
+    assert ng.percent_unit(unit)
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [None, "", "percentile", "per centimetre", "pp. (pages)", "ppm", "ppb", "app downloads", "bps", "basis points",
+     "people", "USD", "seats"],
+)
+def test_percent_unit_rejects(unit):
+    assert not ng.percent_unit(unit)
+
+
+def test_percent_question_falls_back_to_the_text_only_without_a_unit():
+    assert ng.percent_question(numeric_q(unit_of_measure=None, question_text="What will the monthly percent change be?"))
+    assert ng.percent_question(numeric_q(unit_of_measure="  ", question_text="Change in percentage points?"))
+    assert not ng.percent_question(numeric_q(unit_of_measure="index points", question_text="What percent of X?"))
+    assert not ng.percent_question(numeric_q(unit_of_measure=None, question_text="What will the 90th percentile be?"))
+
+
+def test_g2_percent_slip_caught_for_pct_and_pp_spellings_on_small_ranges():
+    for unit in ("pct", "p.p.", "ppt"):
+        q = numeric_q(**{**PCT_SMALL, "unit_of_measure": unit})
+        assert ng.units_mismatch(pct([v / 100 for v in SMALL_WRITTEN]), percentile_text(SMALL_WRITTEN, "%"), q)
+        assert ng.units_mismatch(pct(SMALL_WRITTEN), percentile_text(SMALL_WRITTEN, "%"), q) is None
+
+
+def test_g2_percent_slip_caught_with_no_unit_when_the_text_says_percent():
+    q = numeric_q(**{**PCT_SMALL, "unit_of_measure": None, "question_text": "What will the percent change be?"})
+    assert ng.units_mismatch(pct([v / 100 for v in SMALL_WRITTEN]), percentile_text(SMALL_WRITTEN, "%"), q)
+
+
+def test_g2_percentile_unit_is_not_percent():
+    # unit "percentile" on 0..1: "0.5%" honestly parsed as 0.005 must not be flagged
+    q = numeric_q(upper_bound=1, lower_bound=0, open_upper_bound=False, open_lower_bound=False,
+                  unit_of_measure="percentile")
+    written = [0.1, 0.2, 0.4, 0.6, 0.8, 1.0]
+    assert ng.units_mismatch(pct([v / 100 for v in written]), percentile_text(written, "%"), q) is None
+
+
+def test_g2_signed_range_without_percent_unit_leaves_percent_mid_range_alone():
+    # deliberate: "6%" on a seats change is meaningless, so 0.06 vs 6 mid-range isn't flagged
+    q = numeric_q(**{**PP, "unit_of_measure": "seats"})
+    assert ng.units_mismatch(pct([v / 100 for v in PP_WRITTEN]), percentile_text(PP_WRITTEN, "%"), q) is None
+
+
+def test_g2_log_scaled_percent_unit_small_range():
+    q = numeric_q(upper_bound=1, lower_bound=0.01, open_upper_bound=True, open_lower_bound=True, zero_point=0,
+                  unit_of_measure="%")
+    written = [0.05, 0.1, 0.2, 0.3, 0.5, 0.8]
+    assert ng.units_mismatch(pct([v / 100 for v in written]), percentile_text(written, "%"), q)
+    assert ng.units_mismatch(pct(written), percentile_text(written, "%"), q) is None

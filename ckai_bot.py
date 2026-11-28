@@ -808,7 +808,12 @@ class CkaiBot(FallTemplateBot2026):
             parsed = await parse(
                 parsing_instructions + "\n" + numeric_guards.mc_reparse_instructions(question.options)
             )
-            predicted_option_list, rescaled_from = numeric_guards.build_option_list(parsed, question.options)
+            try:
+                predicted_option_list, rescaled_from = numeric_guards.build_option_list(parsed, question.options)
+            except ValueError as again:
+                raise ValueError(
+                    f"Guard G1: still failing after the re-parse for {question.page_url}: {again}"
+                ) from again
         if rescaled_from is not None:
             logger.warning(
                 f"Guard G1: option probabilities for {question.page_url} summed to {rescaled_from:.3f}; rescaled to 1."

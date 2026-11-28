@@ -16,13 +16,20 @@ magnitude ("$300,000" on a "million $" question may be 0.3), and a single
 letter also read as the unit itself when the question's unit names it ("5 m"
 on a metres question). A level is flagged only if every reading differs from
 the parser's by 100x or more and the reading sits inside the range (25% slack),
-and then: on linear questions, the parser's value sits in the outer 1% of the
-range; on log-scaled questions, the parser returned the written number with its
-magnitude word dropped (or a written percentage divided by 100), the slip's own
-signature, so an equivalent unit the reader doesn't know ("12.5 GW" on an MW
-question) never flags. The forecast is flagged when at least 3 levels are found
-in both and at least half of them are flagged. Round 7's 672 saved forecasts:
-none flagged.
+and then:
+- on linear questions, the parser's value sits in the outer 1% of the range, or
+  it carries the slip's own signature: the written number with its magnitude
+  word dropped, or a written percentage divided by 100 when the question is in
+  percent (on a range that spans zero, a slip lands mid-range);
+- on log-scaled questions, it carries the signature (magnitude word or percent),
+  so an equivalent unit the reader doesn't know ("12.5 GW" on an MW question)
+  never flags.
+What "%" means follows the question: a percent unit (or, with no unit, percent
+in the question text) means "5%" is 5; otherwise a range within -1.5 to 1.5
+reads "5%" as 0.05 too. The forecast is flagged when at least 3 levels are found
+in both and at least half of them are flagged. Round 7's 672 saved forecasts
+and replays of every real closed-question shape (backtest/replay_shapes.py):
+no correct parse flagged.
 
 Used by CkaiBot (ckai_bot.py); see benchmarks/PLAN-numeric-guards.md (local).
 """
@@ -197,7 +204,11 @@ _LITERAL_LETTER_UNITS = {
 }
 
 
-_PERCENT_UNIT = re.compile(r"%|\bper ?cent|\bpp\b|percentage[- ]points?", re.IGNORECASE)
+# Percent, per cent, percentage (points), pp, p.p., ppt, pct, %. Not percentile,
+# per centimetre or "pp." (pages).
+_PERCENT_UNIT = re.compile(
+    r"%|\bper ?cent(?:age)?s?\b|\bpp\b(?!\.)|\bp\.\s?p\.|\bppts?\b|\bpcts?\b", re.IGNORECASE
+)
 
 
 def percent_unit(unit: str | None) -> bool:
@@ -205,7 +216,17 @@ def percent_unit(unit: str | None) -> bool:
     return bool(unit) and bool(_PERCENT_UNIT.search(unit))
 
 
-def _candidates(reading: Reading, unit_mag: float, small_range: bool, unit: str | None) -> list[float]:
+def percent_question(question) -> bool:
+    """The question is in percent: by its unit, or by its text when it states no unit."""
+    unit = (getattr(question, "unit_of_measure", None) or "").strip()
+    if unit:
+        return percent_unit(unit)
+    return percent_unit(getattr(question, "question_text", None))
+
+
+def _candidates(
+    reading: Reading, unit_mag: float, small_range: bool, unit: str | None, pct: bool = False
+) -> list[float]:
     """What the forecaster's written value could mean in the question's unit."""
     values = []
     if reading.word:
@@ -218,7 +239,7 @@ def _candidates(reading: Reading, unit_mag: float, small_range: bool, unit: str 
         if unit_mag != 1:  # "$300,000" on a "million $" question
             values.append(reading.number / unit_mag)
     # A fraction range ("5%" means 0.05), unless the unit says the value is in percent.
-    if reading.percent and small_range and not percent_unit(unit):
+    if reading.percent and small_range and not pct:
         values += [v / 100 for v in values]
     return values
 
@@ -287,6 +308,7 @@ def units_mismatch(parsed: Sequence[Percentile], text: str, question) -> str | N
     unit = getattr(question, "unit_of_measure", None)
     unit_mag = unit_magnitude(unit)
     small_range = max(abs(lower), abs(upper)) <= 1.5
+    pct = percent_question(question)
     checked = flagged = 0
     examples = []
     for p in parsed:
@@ -300,9 +322,9 @@ def units_mismatch(parsed: Sequence[Percentile], text: str, question) -> str | N
             continue  # log-scaled: only the slip's own signature can flag a level
         # Mid-range on a linear question: a dropped magnitude word always counts; a percent read
         # as a fraction counts only when the unit is a percentage (otherwise it's ambiguous).
-        mid_range = signature and (bool(reading.word) or percent_unit(unit))
+        mid_range = signature and (bool(reading.word) or pct)
         if all(_level_mismatch(p.value, c, lower, upper, zero_point, mid_range)
-               for c in _candidates(reading, unit_mag, small_range, unit)):
+               for c in _candidates(reading, unit_mag, small_range, unit, pct)):
             flagged += 1
             written = f"{reading.number:g}{' ' + reading.word if reading.word else ''}{'%' if reading.percent else ''}"
             examples.append(f"p{level}: parsed {p.value:g}, written {written}")
@@ -320,7 +342,7 @@ def _plain(x: float) -> str:
 def reparse_instructions(question) -> str:
     """Extra parser instructions for the one re-parse after a units flag."""
     lower, upper = _bounds(question)
-    if percent_unit(question.unit_of_measure):
+    if percent_question(question):
         percent_rule = "- Percentages: the unit is a percentage or percentage points, so '5%' is 5, not 0.05."
     elif max(abs(lower), abs(upper)) <= 1.5:
         percent_rule = "- Percentages: the range lies within -1.5 to 1.5, so '5%' is 0.05."
