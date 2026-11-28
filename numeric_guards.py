@@ -274,7 +274,7 @@ _PERCENT_ABBREV = re.compile(
 # With no unit, only phrasing that states the answer's unit counts, not a passing
 # "100 percent renewable" in the question.
 _PERCENT_TEXT = re.compile(
-    r"\b(?:in|as an?|what)\s+per[- ]?cent(?:age)?s?\b|\bpercentage\b|\bper[- ]?cent(?:age)?\s+change\b"
+    r"\b(?:in|as an?|what)\s+per[- ]?cent(?:age)?s?\b|\bpercentage\b(?!\s+(?:decline|drop|fall|increase|rise|gain|growth|change)\b)|\bper[- ]?cent(?:age)?\s+change\b"
     r"|\(\s*(?:%|per[- ]?cent)\s*\)|\bin\s+%",
     re.IGNORECASE,
 )
@@ -286,8 +286,11 @@ def percent_unit(unit: str | None) -> bool:
         return False
     if _PERCENT_WORD.search(unit):
         return True
-    # pp as an abbreviation of pages isn't percentage points
-    return "page" not in unit.lower() and bool(_PERCENT_ABBREV.search(unit))
+    # pp for pages, ppt for parts per trillion and PCT for the patent treaty aren't percentages
+    lowered = unit.lower()
+    if any(word in lowered for word in ("page", "trillion", "parts per", "patent", "ng/")):
+        return False
+    return bool(_PERCENT_ABBREV.search(unit))
 
 
 def percent_question(question) -> bool:

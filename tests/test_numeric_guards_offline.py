@@ -701,7 +701,8 @@ def test_percent_unit_matches(unit):
 @pytest.mark.parametrize(
     "unit",
     [None, "", "percentile", "per centimetre", "pp. (pages)", "pp (pages)", "pages (pp)", "ppm", "ppb",
-     "app downloads", "bps", "basis points", "people", "USD", "seats", "PCT applications", "ppt emissions"],
+     "app downloads", "bps", "basis points", "people", "USD", "seats", "PCT applications", "ppt emissions",
+     "ppt (parts per trillion)", "PCT (Patent Cooperation Treaty) applications", "ppt (ng/L)"],
 )
 def test_percent_unit_rejects(unit):
     assert not ng.percent_unit(unit)
@@ -913,3 +914,8 @@ def test_read_option_labels_declines_shortened_names():
     options = ["Google (incl. Google DeepMind)", "Anthropic", "Other"]
     text = labels("Option_A (Google): 0.5", "Option_B (Anthropic): 0.3", "Option_C (Other): 0.2")
     assert ng.read_option_labels(text, options) is None
+
+
+def test_percent_question_ignores_a_percentage_change_in_passing():
+    q = numeric_q(unit_of_measure=None, question_text="What will Apple's market cap be after a percentage decline?")
+    assert not ng.percent_question(q)
