@@ -50,6 +50,7 @@ ROUND4_PLAN = ROOT / "benchmarks" / "PLAN-refine-round4.md"
 ROUND5_PLAN = ROOT / "benchmarks" / "PLAN-refine-round5.md"
 ROUND6_PLAN = ROOT / "benchmarks" / "PLAN-refine-round6-levels.md"
 ROUND7_PLAN = ROOT / "benchmarks" / "PLAN-refine-round7-numeric.md"
+TECHNIQUE_PLAN = ROOT / "benchmarks" / "PLAN-technique-screen.md"  # round 9: --arm runs and round-9 items
 DATA_BLOCK_PLAN = ROUND5_PLAN  # the plan hashed into --data-block launches; round-6 item files switch it (main)
 DATA_BLOCKS = ("off", "fb", "ours")  # round 5: A0 no value, A1 ForecastBench's value, A2 our dated block
 # Forecasters the backtest may use, with their stated training cutoffs. Freezes start Aug 1, 2026.
@@ -169,7 +170,8 @@ def prediction_fields(kind: str, value) -> dict:
     return {"prediction": value}
 
 
-def configure_env(effort: str = DEFAULT_EFFORT, prompt: str = "template", evidence: bool = False) -> None:
+def configure_env(effort: str = DEFAULT_EFFORT, prompt: str = "template", evidence: bool = False,
+                  arm: str = "template") -> None:
     import claude_cli_llm
 
     claude_cli_llm.PLAIN_SYSTEM_PROMPT = BACKTEST_SYSTEM_PROMPT
@@ -183,6 +185,7 @@ def configure_env(effort: str = DEFAULT_EFFORT, prompt: str = "template", eviden
     os.environ["PARSER_MODEL"] = HELPER
     os.environ["PROMPT_VERSION"] = prompt
     os.environ["PROMPT_EVIDENCE"] = "on" if evidence else "off"
+    os.environ["PROMPT_ARM"] = arm
     for name in ("REASONING_EFFORT", "FORECASTER_MAX_TOKENS", "PREDICTIONS_PER_QUESTION"):
         os.environ.pop(name, None)
 
@@ -208,6 +211,8 @@ def write_launch(batch_dir: Path, meta: dict, args: argparse.Namespace) -> None:
         plan = ROUND4_PLAN
     if args.data_block:
         plan = DATA_BLOCK_PLAN
+    if getattr(args, "arm", None) is not None:
+        plan = TECHNIQUE_PLAN
     version = subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip()
     lines = {
         "command": " ".join(shlex.quote(a) for a in sys.argv),
@@ -236,6 +241,8 @@ def write_launch(batch_dir: Path, meta: dict, args: argparse.Namespace) -> None:
         "freeze_from": meta["freeze_from"],
         "data_block": args.data_block or "unused",
         "data_research_sha256": _sha256(ROOT / "data_research.py") if args.data_block else "unused",
+        "prompt_arm": getattr(args, "arm", None) or "unused",
+        "prompts_r9_sha256": _sha256(ROOT / "prompts_r9.py") if getattr(args, "arm", None) is not None else "unused",
         "start": args.start,
         "limit": args.limit,
         "parallel": args.parallel,
@@ -323,6 +330,12 @@ def check_resume_settings(first_launch: str, args: argparse.Namespace) -> str | 
         return "--data-block differs from this batch's first launch."
     if args.data_block and lines.get("data_research_sha256") != _sha256(ROOT / "data_research.py"):
         return "data_research.py changed since this batch's first launch."
+    if lines.get("prompt_arm", "unused") != (getattr(args, "arm", None) or "unused"):
+        return "--arm differs from this batch's first launch."
+    if getattr(args, "arm", None) is not None and lines.get("prompts_r9_sha256") != _sha256(ROOT / "prompts_r9.py"):
+        return "prompts_r9.py changed since this batch's first launch."
+    if getattr(args, "arm", None) is not None and lines.get("plan_sha256") != _sha256(TECHNIQUE_PLAN):
+        return f"the plan ({TECHNIQUE_PLAN.name}) changed since this batch's first launch."
     if args.data_block and not DATA_BLOCK_PLAN.exists():
         return f"the plan (benchmarks/{DATA_BLOCK_PLAN.name}) is missing; it is hashed into every launch."
     if args.data_block and lines.get("plan_sha256") != _sha256(DATA_BLOCK_PLAN):
@@ -667,6 +680,7 @@ def main() -> None:
     parser.add_argument("--prompt", default="template", choices=["template", "v2"],
                         help="binary prompt: the template's or prompts_v2.py")
     parser.add_argument("--evidence", action="store_true", help="add the round-4 evidence-and-window step")
+    parser.add_argument("--arm", default=None, help="round 9: a prompt arm from prompts_r9.py (template = control)")
     parser.add_argument("--reverse", action="store_true",
                         help="ask for P(No) (round 4, X1); predictions are P(No), combined later")
     parser.add_argument("--data-block", choices=DATA_BLOCKS, default=None,
@@ -701,7 +715,12 @@ def main() -> None:
     refuse_in_ci()
     import ckai_bot  # noqa: F401  (loads .env, including RKIT_PATH)
 
-    configure_env(args.effort, args.prompt, args.evidence)
+    if args.arm is not None:
+        from prompts_r9 import ARMS
+
+        if args.arm not in ARMS:
+            parser.error(f"--arm must be one of {', '.join(ARMS)}")
+    configure_env(args.effort, args.prompt, args.evidence, args.arm or "template")
     block_metaculus()
     if args.probe_date:
         asyncio.run(probe_date())
@@ -716,9 +735,11 @@ def main() -> None:
         parser.error("--batch is required")
 
     meta = json.loads(QUESTIONS.read_text())
-    if meta.get("round") in (6, 7):  # round-6/7 self-made items are hashed against their own plan
+    if meta.get("round") in (6, 7, 9):  # self-made items are hashed against their own plan
         global DATA_BLOCK_PLAN
-        DATA_BLOCK_PLAN = ROUND6_PLAN if meta["round"] == 6 else ROUND7_PLAN
+        DATA_BLOCK_PLAN = {6: ROUND6_PLAN, 7: ROUND7_PLAN, 9: TECHNIQUE_PLAN}[meta["round"]]
+    if meta.get("round") == 9 and args.arm is None:
+        parser.error("round-9 items need --arm (template for the control)")
     questions = meta["questions"]
     end = None if args.limit is None else args.start + args.limit
     chosen = questions[args.start : end]

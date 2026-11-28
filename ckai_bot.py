@@ -533,6 +533,16 @@ def prompt_version() -> str:
     return value
 
 
+def prompt_arm() -> str:
+    """PROMPT_ARM: a round-9 backtest arm (prompts_r9.py); template (default) changes nothing."""
+    from prompts_r9 import ARMS
+
+    value = (_env("PROMPT_ARM") or "template").strip().lower()
+    if value not in ARMS:
+        raise ValueError(f"PROMPT_ARM must be one of {', '.join(ARMS)}, not {value!r}")
+    return value
+
+
 def prompt_evidence() -> bool:
     """PROMPT_EVIDENCE: on adds the round-4 evidence-and-window step to binary prompts; off (default)."""
     value = (_env("PROMPT_EVIDENCE") or "off").strip().lower()
@@ -627,6 +637,7 @@ class CkaiBot(FallTemplateBot2026):
         self._wiki: LiveWiki | None = None
         self._wiki_parts: dict[str, str] = {}
         self._prompt_version = prompt_version()
+        self._prompt_arm = prompt_arm()
         self._prompt_evidence = prompt_evidence()
         self._reverse_binary = False  # backtest only (round 4, X1): ask for P(No) instead
         if self._wiki_mode != "off":
@@ -766,7 +777,16 @@ class CkaiBot(FallTemplateBot2026):
             prompt = add_evidence_step(prompt)
         if self._reverse_binary:
             prompt = reverse_wrap(prompt)
+        prompt = self._apply_arm("binary", prompt, question)
         return await super()._binary_prompt_to_forecast(question, prompt)
+
+    def _apply_arm(self, kind: str, prompt: str, question) -> str:
+        """Round-9 backtest arms (prompts_r9.py). The default, template, returns the prompt unchanged."""
+        if self._prompt_arm == "template":
+            return prompt
+        import prompts_r9
+
+        return prompts_r9.apply(self._prompt_arm, kind, prompt, question)
 
     # ---- Guards G1 and G2 (numeric_guards.py; benchmarks/PLAN-numeric-guards.md) ----
     # Both overrides repeat the template's (main.py) forecaster call and parsing
@@ -787,6 +807,7 @@ class CkaiBot(FallTemplateBot2026):
             {self._create_resolved_question_parsing_message()}
             """
         )
+        prompt = self._apply_arm("multiple_choice", prompt, question)
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
 
@@ -860,6 +881,7 @@ class CkaiBot(FallTemplateBot2026):
         import main
         from forecasting_tools import NumericDistribution, Percentile
 
+        prompt = self._apply_arm("numeric", prompt, question)
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = self._numeric_parsing_instructions(question)
