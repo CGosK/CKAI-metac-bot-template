@@ -36,10 +36,16 @@ What it adds to the template:
   in CI, when publishing, outside the bot-testing area, and unless every LLM
   setting is a claude-cli model (research may also be no_research or
   asknews/news-summaries).
+- Closed-question drill: `--mode closed_questions --dry-run --tournaments
+  <slugs>` forecasts questions whose forecasting window has closed and whose
+  resolution is still due, in past or current seasons on a fixed list, to test
+  the pipeline on real question shapes. Dry run only; claude-cli models are
+  allowed here too. `--results FILE` writes one JSON line per question.
 
 Usage:
     uv run python ckai_bot.py --mode test_questions --dry-run
     uv run python ckai_bot.py --mode test_questions --dry-run --max-questions 3
+    uv run python ckai_bot.py --mode closed_questions --dry-run --tournaments fall-futureeval-2026 --per-type 2
     uv run python ckai_bot.py --mode test_questions
     uv run python ckai_bot.py --mode tournament
 
@@ -53,8 +59,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextvars
+import json
 import logging
 import os
+import random
 import signal
 import sys
 import threading
@@ -62,7 +70,8 @@ import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from fractions import Fraction
-from typing import Literal
+from pathlib import Path
+from typing import Literal, NamedTuple
 
 import dotenv
 
@@ -83,6 +92,8 @@ from forecasting_tools import (  # noqa: E402
     PredictionTypes,
     ReasonedPrediction,
 )
+from forecasting_tools.data_models.questions import QuestionState  # noqa: E402
+from forecasting_tools.helpers.metaculus_client import ApiFilter  # noqa: E402
 
 from claude_cli_llm import (  # noqa: E402
     PLAIN,
@@ -326,16 +337,18 @@ def uses_claude_cli() -> bool:
 
 def check_claude_cli_config(run_mode: str, publish: bool) -> None:
     """With claude-cli models, every setting must be one and the run must be a
-    local dry run on the bot-testing area. Raises ClaudeCliRefused otherwise."""
+    local dry run on the bot-testing area or the closed-question drill. Raises
+    ClaudeCliRefused otherwise."""
     refuse_in_ci()
     if publish:
         raise ClaudeCliRefused(
             "claude-cli models are for dry runs only. Add --dry-run, or use API-key models to publish."
         )
-    if run_mode != "test_questions":
+    if run_mode not in ("test_questions", "closed_questions"):
         raise ClaudeCliRefused(
-            "claude-cli models run only on the bot-testing area (--mode test_questions). "
-            "Running on open tournament questions and then changing the bot breaks the tournament rules."
+            "claude-cli models run only on the bot-testing area (--mode test_questions) or on closed "
+            "questions (--mode closed_questions). Running on open tournament questions and then "
+            "changing the bot breaks the tournament rules."
         )
     forecasters = parse_model_list(_env("FORECASTER_MODELS"))
     problems = []
@@ -361,6 +374,118 @@ def check_claude_cli_config(run_mode: str, publish: bool) -> None:
             "also be no_research or AskNews), so no library default is used. Set: "
             + ", ".join(problems)
         )
+
+
+# Closed-question drill (benchmarks/PLAN-before-dec5.md). Metaculus allows testing
+# on closed tournament questions. Only these seasons, never a live one: add a
+# season here only once its forecasting has ended or the bot isn't entered in it.
+CLOSED_DRILL_TOURNAMENTS: dict[str, int] = {
+    "spring-aib-2026": 32916,
+    "summer-futureeval-2026": 33022,
+    "fall-futureeval-2026": 33121,
+}
+
+
+class DrillRefused(RuntimeError):
+    """The closed-question drill was asked to do something it must not."""
+
+
+class DrillOptions(NamedTuple):
+    slugs: tuple[str, ...]
+    per_type: int | None
+    seed: int
+    results: Path | None
+
+
+def check_drill_slugs(slugs) -> None:
+    unknown = [s for s in slugs if s not in CLOSED_DRILL_TOURNAMENTS]
+    if not slugs or unknown:
+        raise DrillRefused(
+            "The closed-question drill runs only on these tournaments: "
+            + ", ".join(CLOSED_DRILL_TOURNAMENTS)
+            + (". Not allowed: " + ", ".join(map(str, unknown)) if unknown else ". None given.")
+        )
+
+
+def _as_utc(t: datetime | None) -> datetime | None:
+    if t is None:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def closed_drill_problem(question: MetaculusQuestion, slugs, now: datetime) -> str | None:
+    """Why the drill must not forecast this question, or None if it may. It must
+    be closed (not upcoming, open or resolved), due to resolve after `now`, and in
+    one of the drill's tournaments. A resolved question would meet the template's
+    "Today is" date and the parser's already-resolved rule, which never happen live."""
+    if question.state != QuestionState.CLOSED:
+        state = question.state.value if question.state else "unknown"
+        return f"state is {state}, not closed"
+    due = _as_utc(question.scheduled_resolution_time)
+    if due is None or due <= now:
+        return "its scheduled resolution is not in the future"
+    if not set(question.tournament_slugs) & set(slugs):
+        return "it is not in the drill's tournaments"
+    return None
+
+
+def fetch_closed_drill_questions(client: MetaculusClient, slugs) -> list[MetaculusQuestion]:
+    """Every question in the drill's tournaments that the drill may forecast.
+    The API is asked for closed questions due to resolve later; each one is
+    checked again here."""
+    check_drill_slugs(slugs)
+    now = datetime.now(timezone.utc)
+    api_filter = ApiFilter(
+        allowed_tournaments=[CLOSED_DRILL_TOURNAMENTS[s] for s in slugs],
+        allowed_statuses=["closed"],
+        scheduled_resolve_time_gt=now,
+        group_question_mode="unpack_subquestions",
+    )
+    # Fetched outside the bot's asyncio.run.
+    questions = asyncio.run(
+        client.get_questions_matching_filter(
+            api_filter, num_questions=10_000, error_if_question_target_missed=False
+        )
+    )
+    kept = [q for q in questions if closed_drill_problem(q, slugs, now) is None]
+    if len(kept) != len(questions):
+        logger.warning(f"Closed-question drill: left out {len(questions) - len(kept)} questions the check refused")
+    return kept
+
+
+def sample_per_type(questions: Sequence[MetaculusQuestion], per_type: int | None, seed: int) -> list[MetaculusQuestion]:
+    """All questions, or a seeded sample of up to per_type of each question type,
+    in a stable order (type name, then question id)."""
+    by_type: dict[str, list[MetaculusQuestion]] = {}
+    for q in sorted(questions, key=lambda q: (type(q).__name__, q.id_of_question or 0)):
+        by_type.setdefault(type(q).__name__, []).append(q)
+    rng = random.Random(seed)
+    picked: list[MetaculusQuestion] = []
+    for _, group in sorted(by_type.items()):
+        if per_type is not None and len(group) > per_type:
+            chosen = set(rng.sample(range(len(group)), per_type))
+            group = [q for i, q in enumerate(group) if i in chosen]
+        picked += group
+    return picked
+
+
+def write_drill_results(path: Path, questions: Sequence[MetaculusQuestion], reports: Sequence) -> None:
+    """One JSON line per question: lost or not, the errors, minutes taken."""
+    rows = []
+    for q, report in zip(questions, reports, strict=True):
+        row: dict = {"url": q.page_url, "question_id": q.id_of_question, "type": type(q).__name__}
+        if isinstance(report, BaseException):
+            row.update(lost=True, error=f"{type(report).__name__}: {str(report)[:4000]}")
+        else:
+            row.update(
+                lost=False,
+                errors=[str(e)[:2000] for e in report.errors],
+                minutes=report.minutes_taken,
+                prediction=str(report.prediction)[:1000],
+            )
+        rows.append(row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
 def llms_from_env() -> dict[str, str | GeneralLlm]:
@@ -542,10 +667,29 @@ class CkaiBot(FallTemplateBot2026):
                 + ", ".join(not_cli)
             )
 
+    # Set by the closed-question drill: its tournaments. None for every other run.
+    closed_drill_slugs: frozenset[str] | None = None
+
     async def forecast_questions(self, questions: Sequence[MetaculusQuestion], *args, **kwargs):  # type: ignore[override]
         if self._claude_cli:
             # Checked again here: publishing could have been switched on after the bot was built.
             self._check_claude_cli_bot()
+        if self.closed_drill_slugs is not None:
+            check_drill_slugs(sorted(self.closed_drill_slugs))
+            if self.publish_reports_to_metaculus:
+                raise DrillRefused("The closed-question drill is a dry run; publishing is on.")
+            now = datetime.now(timezone.utc)
+            refused = [
+                f"{q.page_url} ({problem})"
+                for q in questions
+                if (problem := closed_drill_problem(q, self.closed_drill_slugs, now))
+            ]
+            if refused:
+                raise DrillRefused(
+                    "The closed-question drill forecasts only closed questions in its tournaments that "
+                    "resolve later. Not allowed: " + "; ".join(refused[:5])
+                )
+        elif self._claude_cli:
             outside = [
                 q.page_url for q in questions if set(q.tournament_slugs) != {"bot-testing-area"}
             ]
@@ -789,7 +933,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the CKAI forecasting bot")
     parser.add_argument(
         "--mode",
-        choices=["tournament", "metaculus_cup", "test_questions"],
+        choices=["tournament", "metaculus_cup", "test_questions", "closed_questions"],
         default="tournament",
     )
     parser.add_argument(
@@ -803,12 +947,40 @@ def main() -> None:
         default=None,
         help="test_questions mode only: forecast this many bot-testing-area questions",
     )
+    parser.add_argument(
+        "--tournaments",
+        help="closed_questions mode: comma-separated slugs from " + ", ".join(CLOSED_DRILL_TOURNAMENTS),
+    )
+    parser.add_argument(
+        "--per-type",
+        type=int,
+        default=None,
+        help="closed_questions mode: a seeded sample of up to this many questions of each type (default all)",
+    )
+    parser.add_argument("--seed", type=int, default=0, help="closed_questions mode: sampling seed")
+    parser.add_argument(
+        "--results", type=Path, default=None, help="closed_questions mode: write one JSON line per question here"
+    )
     args = parser.parse_args()
-    run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
+    run_mode: Literal["tournament", "metaculus_cup", "test_questions", "closed_questions"] = args.mode
     dry_run = args.dry_run or (_env("DRY_RUN") or "").lower() in TRUE_VALUES
     publish = not dry_run
     if args.max_questions is not None and (run_mode != "test_questions" or args.max_questions < 1):
         parser.error("--max-questions needs --mode test_questions and a number of at least 1")
+    drill = None
+    if run_mode == "closed_questions":
+        if publish:
+            parser.error("--mode closed_questions is a dry run only: add --dry-run")
+        slugs = tuple(s.strip() for s in (args.tournaments or "").split(",") if s.strip())
+        try:
+            check_drill_slugs(slugs)
+        except DrillRefused as exc:
+            parser.error(str(exc))
+        if args.per_type is not None and args.per_type < 1:
+            parser.error("--per-type needs a number of at least 1")
+        drill = DrillOptions(slugs, args.per_type, args.seed, args.results)
+    elif args.tournaments or args.per_type is not None or args.results is not None:
+        parser.error("--tournaments, --per-type and --results need --mode closed_questions")
     try:
         effort = reasoning_effort()  # checked even if FORECASTER_MODELS is unset
         wiki_mode = wiki_research_mode()
@@ -828,7 +1000,7 @@ def main() -> None:
         except ClaudeCliRefused as exc:
             sys.exit(f"Refused: {exc}")
         if not _env("METACULUS_TOKEN"):
-            sys.exit("METACULUS_TOKEN is missing; it's needed to read the bot-testing-area questions.")
+            sys.exit("METACULUS_TOKEN is missing; it's needed to read the questions.")
     else:
         check_environment(strict=True)
     print_startup_banner(run_mode, will_publish=publish)
@@ -853,7 +1025,7 @@ def main() -> None:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, _interrupt)
     try:
-        reports = _run(bot, client, run_mode, args.max_questions)
+        reports = _run(bot, client, run_mode, args.max_questions, drill)
     except KeyboardInterrupt:
         kill_running_calls()
         raise
@@ -887,7 +1059,30 @@ def pick_questions(questions: Sequence[MetaculusQuestion], n: int) -> list[Metac
     return picked
 
 
-def _run(bot: CkaiBot, client: MetaculusClient, run_mode: str, max_questions: int | None) -> list:
+def _run(
+    bot: CkaiBot,
+    client: MetaculusClient,
+    run_mode: str,
+    max_questions: int | None,
+    drill: DrillOptions | None = None,
+) -> list:
+    if run_mode == "closed_questions":
+        if drill is None:
+            raise DrillRefused("--mode closed_questions needs its options")
+        bot.skip_previously_forecasted_questions = False
+        bot.closed_drill_slugs = frozenset(drill.slugs)
+        questions = fetch_closed_drill_questions(client, drill.slugs)
+        picked = sample_per_type(questions, drill.per_type, drill.seed)
+        logger.info(
+            "Closed-question drill: forecasting %d of %d questions: %s",
+            len(picked),
+            len(questions),
+            [(type(q).__name__, q.page_url) for q in picked],
+        )
+        reports = asyncio.run(bot.forecast_questions(picked, return_exceptions=True))
+        if drill.results is not None:
+            write_drill_results(drill.results, picked, reports)
+        return reports
     if run_mode == "tournament":
         reports = asyncio.run(
             bot.forecast_on_tournament(

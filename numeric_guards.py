@@ -232,7 +232,9 @@ def _position(x: float, lower: float, upper: float, zero_point: float | None) ->
     return (x - lower) / (upper - lower)
 
 
-def _level_mismatch(parsed: float, read: float, lower: float, upper: float, zero_point: float | None) -> bool:
+def _level_mismatch(
+    parsed: float, read: float, lower: float, upper: float, zero_point: float | None, signature: bool = False
+) -> bool:
     if parsed == 0 or read == 0 or (parsed > 0) != (read > 0):
         return False
     if abs(math.log10(abs(parsed)) - math.log10(abs(read))) < math.log10(RATIO) - 1e-9:
@@ -247,7 +249,9 @@ def _level_mismatch(parsed: float, read: float, lower: float, upper: float, zero
         # it apart. units_mismatch requires the slip's own signature there instead.
         return read_plausible
     parsed_at_edge = parsed_position < EDGE or parsed_position > 1 - EDGE
-    return read_plausible and parsed_at_edge
+    # On a range that spans zero, a slip lands near zero, mid-range: the slip's own
+    # signature flags it there (found by replaying real question shapes, R0).
+    return read_plausible and (parsed_at_edge or signature)
 
 
 def _slip_signature(parsed: float, reading: Reading) -> bool:
@@ -282,9 +286,10 @@ def units_mismatch(parsed: Sequence[Percentile], text: str, question) -> str | N
             continue
         reading = readings[level]
         checked += 1
-        if zero_point is not None and not _slip_signature(p.value, reading):
+        signature = _slip_signature(p.value, reading)
+        if zero_point is not None and not signature:
             continue  # log-scaled: only the slip's own signature can flag a level
-        if all(_level_mismatch(p.value, c, lower, upper, zero_point)
+        if all(_level_mismatch(p.value, c, lower, upper, zero_point, signature)
                for c in _candidates(reading, unit_mag, small_range, unit)):
             flagged += 1
             written = f"{reading.number:g}{' ' + reading.word if reading.word else ''}{'%' if reading.percent else ''}"
@@ -309,7 +314,8 @@ def reparse_instructions(question) -> str:
         "- Write every value as a plain number in that unit. Write magnitude words out in full: "
         "'2.4 million' is 2400000 when the unit is people, but 2.4 when the unit is 'million people' "
         "or 'M'.\n"
-        "- Percentages: when the range runs 0 to 100, '5%' is 5, not 0.05."
+        "- Percentages: unless the range lies within -1.5 to 1.5, '5%' is 5, not 0.05 (also for "
+        "percentage points)."
     )
 
 

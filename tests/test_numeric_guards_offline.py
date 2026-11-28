@@ -609,3 +609,53 @@ def test_backtest_forecast_one_propagates_a_guard_raise(monkeypatch):
     monkeypatch.setattr(bt, "to_question", lambda _q: numeric_q())
     with pytest.raises(ValueError, match="Guard G2"):
         asyncio.run(bt.forecast_one(bot, q, 0))
+
+
+# ---- G2 on ranges that span zero (found by R0, the real-shape replay) ---------------
+
+PP = dict(upper_bound=15, lower_bound=-15, open_upper_bound=True, open_lower_bound=True, unit_of_measure="pp")
+JOBS = dict(upper_bound=150_000, lower_bound=-49_000, open_upper_bound=True, open_lower_bound=True,
+            unit_of_measure="jobs")
+PP_WRITTEN = [-4, -1, 1.5, 3, 5, 6]
+JOBS_WRITTEN = [12.5, 40, 61.2, 75, 90.3, 104]
+
+
+@pytest.mark.parametrize(
+    ("question", "parsed", "text"),
+    [
+        # "6%" read as 0.06 on a percentage-point change: the slip lands near zero, mid-range
+        (numeric_q(**PP), [v / 100 for v in PP_WRITTEN], percentile_text(PP_WRITTEN, "%")),
+        # "90.3 thousand" read as 90.3 on a jobs change that spans zero
+        (numeric_q(**JOBS), JOBS_WRITTEN, percentile_text(JOBS_WRITTEN, " thousand")),
+        (numeric_q(**JOBS), JOBS_WRITTEN, percentile_text([f"{v}k" for v in JOBS_WRITTEN])),
+    ],
+)
+def test_g2_flags_signed_slips_mid_range(question, parsed, text):
+    assert ng.units_mismatch(pct(parsed), text, question) is not None
+
+
+@pytest.mark.parametrize(
+    ("question", "parsed", "text"),
+    [
+        # the same answers parsed correctly
+        (numeric_q(**PP), PP_WRITTEN, percentile_text(PP_WRITTEN, "%")),
+        (numeric_q(**JOBS), [v * 1000 for v in JOBS_WRITTEN], percentile_text(JOBS_WRITTEN, " thousand")),
+        # the unit carries the magnitude, so 90.3 is right
+        (numeric_q(**{**JOBS, "upper_bound": 150, "lower_bound": -49, "unit_of_measure": "thousand jobs"}),
+         JOBS_WRITTEN, percentile_text(JOBS_WRITTEN, " thousand")),
+        # a genuine near-zero answer, written and parsed alike
+        (numeric_q(**PP), [-0.06, -0.03, 0.0, 0.02, 0.05, 0.08], percentile_text([-0.06, -0.03, 0.0, 0.02, 0.05, 0.08])),
+        # a 100x gap mid-range without the signature (no magnitude word, no %) is still not flagged
+        (numeric_q(**JOBS), [40, 50, 60, 70, 80, 90], percentile_text([4000, 5000, 6000, 7000, 8000, 9000])),
+        # a fraction range: "6%" is 0.06
+        (numeric_q(upper_bound=0.15, lower_bound=-0.15, open_upper_bound=True, open_lower_bound=True,
+                   unit_of_measure=None), [v / 100 for v in PP_WRITTEN], percentile_text(PP_WRITTEN, "%")),
+    ],
+)
+def test_g2_signed_ranges_not_flagged(question, parsed, text):
+    assert ng.units_mismatch(pct(parsed), text, question) is None
+
+
+def test_reparse_instructions_cover_percentage_points():
+    text = ng.reparse_instructions(numeric_q(**PP))
+    assert "-15 to 15" in text and "'5%' is 5" in text and "percentage points" in text
