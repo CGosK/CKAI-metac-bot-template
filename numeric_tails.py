@@ -19,6 +19,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+MIN_INNER = 0.02  # the floor is skipped when it would leave less than this inside the range
+MIN_STEP = 6e-5  # the library refuses CDF points closer than 5e-5; keep a margin
+
 
 def floor_cdf(cdf: Sequence[float], floor: float, open_lower: bool, open_upper: bool) -> list[float]:
     """CDF heights with at least `floor` below the lower bound and above the upper bound (open bounds only).
@@ -32,14 +35,17 @@ def floor_cdf(cdf: Sequence[float], floor: float, open_lower: bool, open_upper: 
         return list(cdf)
     inner = pmf[1:-1]
     total = sum(inner)
-    if total <= 0:
-        raise ValueError("no probability inside the range to rescale")
+    if total <= 0 or 1 - below - above < MIN_INNER:
+        return list(cdf)  # nearly all the mass is beyond a bound: the floor can't be met sensibly
     scale = (1 - below - above) / total
     out, acc = [], below
     out.append(acc)
     for x in inner:
         acc += x * scale
         out.append(acc)
+    for i in range(1, len(out)):  # keep the library's minimum spacing after the rescale
+        if out[i] - out[i - 1] < MIN_STEP:
+            out[i] = out[i - 1] + MIN_STEP
     return out
 
 
@@ -53,11 +59,39 @@ def apply_floor(distribution, question, floor: float):
     cdf = distribution.get_cdf()
     heights = [p.percentile for p in cdf]
     new = floor_cdf(heights, floor, question.open_lower_bound, question.open_upper_bound)
-    if new == heights:
+    if new == heights or new[-1] >= 1:
         return distribution
-    return NumericDistribution.from_question(
-        [Percentile(value=p.value, percentile=h) for p, h in zip(cdf, new)], question
-    )
+    try:
+        return NumericDistribution.from_question(
+            [Percentile(value=p.value, percentile=h) for p, h in zip(cdf, new)], question
+        )
+    except ValueError:  # the library refuses the floored CDF: submit the pooled forecast unchanged
+        return distribution
+
+
+def floor_prediction(prediction, question, floor: float):
+    """apply_floor on a continuous numeric question, and on each continuous numeric branch of a conditional
+    question's prediction (the library pools those branches inside ConditionalReport). Anything else unchanged."""
+    from forecasting_tools import ConditionalQuestion, DiscreteQuestion, NumericQuestion
+    from forecasting_tools.data_models.numeric_report import NumericDistribution
+
+    def continuous(q) -> bool:
+        return isinstance(q, NumericQuestion) and not isinstance(q, DiscreteQuestion)
+
+    if floor <= 0:
+        return prediction
+    if continuous(question):
+        return apply_floor(prediction, question, floor)
+    if isinstance(question, ConditionalQuestion):
+        updates = {}
+        for pred_name, q_name in (("prediction_yes", "question_yes"), ("prediction_no", "question_no"),
+                                  ("child", "child")):
+            sub_q, sub_p = getattr(question, q_name, None), getattr(prediction, pred_name, None)
+            if continuous(sub_q) and isinstance(sub_p, NumericDistribution):
+                updates[pred_name] = apply_floor(sub_p, sub_q, floor)
+        if updates:
+            return prediction.model_copy(update=updates)
+    return prediction
 
 
 def tail_mass(distribution) -> tuple[float, float]:

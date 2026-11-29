@@ -816,21 +816,13 @@ class CkaiBot(FallTemplateBot2026):
     async def _aggregate_predictions(self, predictions, question):  # type: ignore[override]
         """The library's pooling, then NUMERIC_TAIL_FLOOR on continuous numeric questions."""
         aggregate = await super()._aggregate_predictions(predictions, question)
-        if (
-            self._numeric_tail_floor > 0
-            and isinstance(question, NumericQuestion)
-            and not isinstance(question, DiscreteQuestion)
-        ):
+        if self._numeric_tail_floor > 0:
             import numeric_tails
 
-            before = numeric_tails.tail_mass(aggregate)
-            aggregate = numeric_tails.apply_floor(aggregate, question, self._numeric_tail_floor)
-            after = numeric_tails.tail_mass(aggregate)
-            if after != before:
-                logger.info(
-                    f"Tail floor {self._numeric_tail_floor} for {question.page_url}: mass beyond the bounds "
-                    f"{before[0]:.4f}/{before[1]:.4f} -> {after[0]:.4f}/{after[1]:.4f}."
-                )
+            floored = numeric_tails.floor_prediction(aggregate, question, self._numeric_tail_floor)
+            if floored is not aggregate:
+                logger.info(f"Tail floor {self._numeric_tail_floor} applied for {question.page_url}.")
+            aggregate = floored
         return aggregate
 
     def _apply_arm(self, kind: str, prompt: str, question) -> str:

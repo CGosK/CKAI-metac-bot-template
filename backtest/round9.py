@@ -237,7 +237,7 @@ def launch_problems(control: str, arm: str) -> list[str]:
     out = []
     if c.get("prompt_arm") != "template":
         out.append(f"control {control} ran prompt_arm {c.get('prompt_arm')!r}, not template")
-    for key in ("questions_sha256", "data_block", "forecaster", "effort"):
+    for key in ("questions_sha256", "data_block", "forecaster", "effort", "predictions_per_question", "plan_sha256"):
         if c.get(key) != a.get(key):
             out.append(f"{key} differs: {c.get(key)!r} vs {a.get(key)!r}")
     for name, lines in (("control", c), ("arm", a)):  # batches from before these lines ran with the template

@@ -188,3 +188,60 @@ def test_live_cdf_is_the_bots_pooling_then_floor():
     want = [p.percentile for p in numeric_tails.apply_floor(pooled, q, 0.03).get_cdf()]
     got = round9b.live_cdf(item, rows, 0.03)
     assert got == pytest.approx(want, abs=1e-12)
+
+
+# ---- review fixes: edges and conditional branches -------------------------------------------------------
+
+Z11 = [-2.326, -1.645, -1.282, -0.842, -0.524, 0.0, 0.524, 0.842, 1.282, 1.645, 2.326]
+
+
+def normal(q, centre, sd):
+    return dist(q, NUM11, [centre + sd * z for z in Z11])
+
+
+@pytest.mark.parametrize(("centre", "sd"), [(122, 1.0), (123, 1.0), (130, 3.0), (126, 0.5)])
+def test_floor_never_crashes_when_the_mass_is_beyond_a_bound(monkeypatch, centre, sd):
+    q = numeric_q()
+    monkeypatch.setenv("NUMERIC_TAIL_FLOOR", "0.03")
+    bot = ckai_bot.build_bot(publish=False, forecaster_models=["openrouter/test/model-a"])
+    result = asyncio.run(bot._aggregate_predictions([normal(q, centre, sd)] * 3, q))
+    below, above = numeric_tails.tail_mass(result)
+    assert above > 0.5 and below >= 0  # submitted, not an error
+
+
+def test_floor_skips_when_too_little_would_be_left_inside():
+    cdf = [0.001, 0.002, 0.003, 0.012]  # 98.8% above the range
+    assert numeric_tails.floor_cdf(cdf, 0.03, True, True) == cdf
+
+
+def test_conditional_numeric_branches_get_the_floor(monkeypatch):
+    from forecasting_tools import BinaryQuestion, ConditionalQuestion
+    from forecasting_tools.data_models.conditional_models import ConditionalPrediction, PredictionAffirmed
+
+    q = numeric_q()
+    parent = BinaryQuestion(**COMMON, question_text="Parent?")
+    cq = ConditionalQuestion(**COMMON, question_text="If parent, then?", parent=parent, child=numeric_q(),
+                             question_yes=numeric_q(), question_no=numeric_q())
+    sharp = normal(q, 100, 1.0)
+    preds = [ConditionalPrediction(parent=PredictionAffirmed(), child=PredictionAffirmed(), prediction_yes=sharp,
+                                   prediction_no=sharp)] * 3
+    plain_bot = ckai_bot.build_bot(publish=False, forecaster_models=["openrouter/test/model-a"])
+    plain = asyncio.run(plain_bot._aggregate_predictions(preds, cq))
+    monkeypatch.setenv("NUMERIC_TAIL_FLOOR", "0.03")
+    bot = ckai_bot.build_bot(publish=False, forecaster_models=["openrouter/test/model-a"])
+    floored = asyncio.run(bot._aggregate_predictions(preds, cq))
+    assert max(numeric_tails.tail_mass(plain.prediction_yes)) < 0.03
+    for branch in (floored.prediction_yes, floored.prediction_no):
+        assert min(numeric_tails.tail_mass(branch)) >= 0.988 * 0.03 + 0.001 - 1e-6
+    assert isinstance(floored.child, PredictionAffirmed)
+
+
+def test_unset_floor_returns_the_librarys_aggregate_object(monkeypatch):
+    q = numeric_q()
+    preds = [normal(q, 100, 1.0)] * 3
+    bot = ckai_bot.build_bot(publish=False, forecaster_models=["openrouter/test/model-a"])
+    from forecasting_tools.forecast_bots.forecast_bot import ForecastBot
+
+    lib = asyncio.run(ForecastBot._aggregate_predictions(bot, preds, q))
+    ours = asyncio.run(bot._aggregate_predictions(preds, q))
+    assert [p.percentile for p in ours.get_cdf()] == [p.percentile for p in lib.get_cdf()]
