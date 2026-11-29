@@ -160,14 +160,18 @@ def test_tail_floor_setting_applies_after_pooling_on_continuous_questions_only(m
 
 
 def test_fresh_dates_and_horizons():
+    import json
+
     from backtest import round9, round9b
 
-    assert len(round9b.T_DATES) == 18 and all(d.weekday() != 2 for d in round9b.T_DATES)
-    assert round9b.T_DATES[0] == date(2026, 10, 12) and round9b.T_DATES[-1] == date(2026, 11, 10)
+    assert len(round9b.T_DATES) == 12 and all(d.weekday() != 2 for d in round9b.T_DATES)
+    assert round9b.T_DATES[0] == date(2026, 10, 12) and round9b.T_DATES[-1] == date(2026, 10, 30)
     assert not set(round9b.T_DATES) & set(round9.T_DATES)
-    with30 = [d for d in round9b.T_DATES if 30 in round9b.horizons_for(d)]
-    assert with30 == [date(2026, 10, 12), date(2026, 10, 13), date(2026, 10, 15), date(2026, 10, 16)]
-    assert all(round9b.horizons_for(d)[0] == 7 for d in round9b.T_DATES)
+    r7 = ROOT / "backtest" / "data" / "round7-numeric.json"
+    if r7.exists():  # local data (gitignored): round 7's T dates are Wednesdays
+        assert not {q["cluster"] for q in json.loads(r7.read_text())["questions"]} & {d.isoformat() for d in round9b.T_DATES}
+    assert all(round9b.horizons_for(d) == (30,) for d in round9b.T_DATES)
+    assert round9b.PER == 18 and len(round9b.T_DATES) * round9b.PER == 216
     items = [{"resolution_date": "2026-11-17", "frequency": "daily"}, {"resolution_date": "2026-11-15", "frequency": "weekly"}]
     assert round9b.resolve_from(items) == date(2026, 11, 30)
 

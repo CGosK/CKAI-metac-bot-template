@@ -6,8 +6,8 @@ Round 9b: a fresh-dates check of 11 percentiles + a tail floor (benchmarks/PLAN-
     uv run python -m backtest.round9b score --control r9b-t0 --arm r9b-t1   # no model calls or requests
 
 build: round 9's builder (round9.build) on fresh dates: every Monday, Tuesday, Thursday and Friday from 2026-10-12
-to 2026-11-10, horizon 7 days on all of them and 30 days where the last vintage exists by RESOLVE_BY, PER primaries
-and 1 backup per (T, horizon), k = 3, no multiple-choice twins.
+to 2026-10-30, horizon 30 days only (plan v2: the live horizon), PER primaries and 1 backup per date, k = 3, no
+multiple-choice twins. The arms run with the data block on (--data-block ours).
 
 score: both batches through the live bot's path: each item's forecasts (their library CDFs, row["cdf"]) pooled by
 pointwise median and standardised (NumericReport.aggregate_predictions), then numeric_tails.apply_floor at FLOOR
@@ -33,19 +33,20 @@ from backtest import scoring_numeric as sn
 DATA = round5.DATA
 ITEMS = DATA / "round9b-items.json"
 OUTCOMES = DATA / "round9b-outcomes.json"
-FIRST_T, LAST_T = date(2026, 10, 12), date(2026, 11, 10)
-RESOLVE_BY = date(2026, 12, 1)
+FIRST_T, LAST_T = date(2026, 10, 12), date(2026, 10, 30)
+RESOLVE_BY = date(2026, 12, 14)
+HORIZONS = (30,)
 T_DATES = [FIRST_T + timedelta(days=d) for d in range((LAST_T - FIRST_T).days + 1)
            if (FIRST_T + timedelta(days=d)).weekday() in (0, 1, 3, 4)]
 VINTAGE_MAX = max(round6.VINTAGE_DAYS.values())
-PER, BACKUPS = 6, 1
+PER, BACKUPS = 18, 1
 FLOOR = 0.03
 PLAN = "PLAN-round9-confirm2.md"
 
 
 def horizons_for(t_date: date) -> tuple[int, ...]:
-    """7 days always; 30 days when the last vintage exists by RESOLVE_BY."""
-    return tuple(h for h in round6.HORIZONS if t_date + timedelta(days=h + VINTAGE_MAX) <= RESOLVE_BY)
+    """30 days, when the last vintage exists by RESOLVE_BY (true for every T date)."""
+    return tuple(h for h in HORIZONS if t_date + timedelta(days=h + VINTAGE_MAX) <= RESOLVE_BY)
 
 
 def resolve_from(questions: list[dict]) -> date:
@@ -116,7 +117,7 @@ def week(q: dict) -> str:
     return str((date.fromisoformat(q["cluster"]) - FIRST_T).days // 7)
 
 
-def compare(control: str, arm: str, floor: float = FLOOR, pool: str = "median", k: int = 5,
+def compare(control: str, arm: str, floor: float = FLOOR, pool: str = "median", k: int = 3,
             outcomes: Path = OUTCOMES) -> dict:
     meta = json.loads(outcomes.read_text())
     qs = {q["id"]: q for q in meta["questions"] if q["role"] == "primary" and q["outcome"] is not None}
@@ -165,7 +166,7 @@ def main() -> None:
     parser.add_argument("--arm")
     parser.add_argument("--floor", type=float, default=FLOOR)
     parser.add_argument("--pool", choices=["median", "mean"], default="median")
-    parser.add_argument("--k", type=int, default=5)
+    parser.add_argument("--k", type=int, default=3)
     args = parser.parse_args()
     if args.step == "score":
         if not (args.control and args.arm):
