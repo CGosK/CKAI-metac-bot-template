@@ -51,6 +51,7 @@ ROUND5_PLAN = ROOT / "benchmarks" / "PLAN-refine-round5.md"
 ROUND6_PLAN = ROOT / "benchmarks" / "PLAN-refine-round6-levels.md"
 ROUND7_PLAN = ROOT / "benchmarks" / "PLAN-refine-round7-numeric.md"
 TECHNIQUE_PLAN = ROOT / "benchmarks" / "PLAN-technique-screen.md"  # round 9: --arm runs and round-9 items
+CONFIRM2_PLAN = ROOT / "benchmarks" / "PLAN-round9-confirm2.md"  # round 9b (items with "round": 10)
 DATA_BLOCK_PLAN = ROUND5_PLAN  # the plan hashed into --data-block launches; round-6 item files switch it (main)
 DATA_BLOCKS = ("off", "fb", "ours")  # round 5: A0 no value, A1 ForecastBench's value, A2 our dated block
 # Forecasters the backtest may use, with their stated training cutoffs. Freezes start Aug 1, 2026.
@@ -186,6 +187,9 @@ def configure_env(effort: str = DEFAULT_EFFORT, prompt: str = "template", eviden
     os.environ["PROMPT_VERSION"] = prompt
     os.environ["PROMPT_EVIDENCE"] = "on" if evidence else "off"
     os.environ["PROMPT_ARM"] = arm
+    # Live numeric settings (ckai_bot.py) are never inherited from .env in a backtest: arms set the prompt.
+    os.environ["NUMERIC_PERCENTILES"] = "6"
+    os.environ["NUMERIC_TAIL_FLOOR"] = "0"
     for name in ("REASONING_EFFORT", "FORECASTER_MAX_TOKENS", "PREDICTIONS_PER_QUESTION"):
         os.environ.pop(name, None)
 
@@ -242,8 +246,10 @@ def write_launch(batch_dir: Path, meta: dict, args: argparse.Namespace) -> None:
         "data_block": args.data_block or "unused",
         "data_research_sha256": _sha256(ROOT / "data_research.py") if args.data_block else "unused",
         "prompt_arm": getattr(args, "arm", None) or "unused",
+        "numeric_percentiles": os.environ.get("NUMERIC_PERCENTILES", "unset"),
+        "numeric_tail_floor": os.environ.get("NUMERIC_TAIL_FLOOR", "unset"),
         "prompts_r9_sha256": _sha256(ROOT / "prompts_r9.py") if getattr(args, "arm", None) is not None else "unused",
-        "roles": "primary only (round 9: backups are never scored)" if meta.get("round") == 9 else "all",
+        "roles": "primary only (round 9: backups are never scored)" if meta.get("round") in (9, 10) else "all",
         "subset": (f"{args.subset} sha256 {_sha256(Path(args.subset.rpartition(':')[0]))}"
                    if getattr(args, "subset", None) else "unused"),
         "start": args.start,
@@ -751,12 +757,15 @@ def main() -> None:
         parser.error("--batch is required")
 
     meta = json.loads(QUESTIONS.read_text())
-    if meta.get("round") in (6, 7, 9):  # self-made items are hashed against their own plan
+    if meta.get("round") == 10:  # round 9b: its own plan is the one hashed for --arm runs
+        global TECHNIQUE_PLAN
+        TECHNIQUE_PLAN = CONFIRM2_PLAN
+    if meta.get("round") in (6, 7, 9, 10):  # self-made items are hashed against their own plan
         global DATA_BLOCK_PLAN
-        DATA_BLOCK_PLAN = {6: ROUND6_PLAN, 7: ROUND7_PLAN, 9: TECHNIQUE_PLAN}[meta["round"]]
-    if meta.get("round") == 9 and args.arm is None:
+        DATA_BLOCK_PLAN = {6: ROUND6_PLAN, 7: ROUND7_PLAN, 9: TECHNIQUE_PLAN, 10: CONFIRM2_PLAN}[meta["round"]]
+    if meta.get("round") in (9, 10) and args.arm is None:
         parser.error("round-9 items need --arm (template for the control)")
-    if meta.get("round") == 9:  # backups are never scored (round9.compare): don't spend calls on them
+    if meta.get("round") in (9, 10):  # backups are never scored (round9.compare): don't spend calls on them
         meta = {**meta, "questions": [q for q in meta["questions"] if q.get("role") != "backup"]}
     questions = meta["questions"]
     end = None if args.limit is None else args.start + args.limit

@@ -52,19 +52,20 @@ def split_of(t_date: date) -> str:
     return "screen" if ((t_date - FIRST_T).days // 7) % 2 == 0 else "confirm"
 
 
-def r9_id(r7_id: str, kind: str) -> str:
-    return hashlib.sha256(f"r9|{kind}|{r7_id}".encode()).hexdigest()[:16]
+def r9_id(r7_id: str, kind: str, prefix: str = "r9") -> str:
+    return hashlib.sha256(f"{prefix}|{kind}|{r7_id}".encode()).hexdigest()[:16]
 
 
-def walk(candidates: list[dict]) -> tuple[list[dict], list[dict]]:
-    """round7.walk with round 9's counts: 3 primaries at k = 3, then 1 backup; one series per question, family cap."""
+def walk(candidates: list[dict], per: int = PER_T_H, backups: int = BACKUPS) -> tuple[list[dict], list[dict]]:
+    """round7.walk with round 9's counts: `per` primaries at k = 3, then `backups` backups; one series per
+    question, family cap."""
     prim, back, used, fam = [], [], set(), Counter()
     for c in candidates:
         if not c["ok"] or c["key"] in used or fam[c["family"]] >= round6.FAMILY_CAP:
             continue
-        if len(prim) < PER_T_H:
+        if len(prim) < per:
             prim.append(c)
-        elif len(back) < BACKUPS:
+        elif len(back) < backups:
             back.append(c)
         else:
             break
@@ -73,7 +74,13 @@ def walk(candidates: list[dict]) -> tuple[list[dict], list[dict]]:
     return prim, back
 
 
-def build(http) -> dict:
+def build(http, t_dates=None, horizons_for=None, per: int = PER_T_H, backups: int = BACKUPS, salt: str = "round9",
+          id_prefix: str = "r9", split_fn=None, mc_twins: bool = True, round_no: int = 9,
+          plan: str = "PLAN-technique-screen.md") -> dict:
+    """The defaults build R9N/R9M exactly as before; round9b.py passes its own dates and counts."""
+    t_dates = T_DATES if t_dates is None else t_dates
+    horizons_for = horizons_for or (lambda t: round6.HORIZONS)
+    split_fn = split_fn or split_of
     meta = round5.load_items(round5.DEFAULT_ITEMS)
     items = meta["questions"]
     keys = sorted({(q["source"], q["series_id"]) for q in items})
@@ -110,40 +117,40 @@ def build(http) -> dict:
         return {"key": key, "source": source, "series_id": sid, "name": s.name, "units": units,
                 "family": round6.family(source, sid, s.name), "k": k, "ok": why is None, "freq": freq, "st": st}
 
-    for t_date in T_DATES:
-        for h in round6.HORIZONS:
+    for t_date in t_dates:
+        for h in horizons_for(t_date):
             cands = sorted(((s, sid, k) for s, sid in keys for k in KS),
-                           key=lambda c: hashlib.sha256(f"round9:{t_date}{h}{c[0]}:{c[1]}{c[2]}".encode()).hexdigest())
+                           key=lambda c: hashlib.sha256(f"{salt}:{t_date}{h}{c[0]}:{c[1]}{c[2]}".encode()).hexdigest())
             seen = []
             for source, sid, k in cands:
                 c = candidate(source, sid, t_date, h, k)
                 if c:
                     seen.append(c)
-                prim, back = walk(seen)
-                if len(prim) == PER_T_H and len(back) == BACKUPS:
+                prim, back = walk(seen, per, backups)
+                if len(prim) == per and len(back) == backups:
                     break
-            prim, back = walk(seen)
-            if len(prim) != PER_T_H or len(back) != BACKUPS:
+            prim, back = walk(seen, per, backups)
+            if len(prim) != per or len(back) != backups:
                 raise SystemExit(f"build check failed: T {t_date} h {h} has {len(prim)} numeric and {len(back)} "
                                  "backups; nothing written")
             bg = backgrounds.get
             for role, chosen in (("primary", prim), ("backup", back)):
                 for rank, c in enumerate(chosen):
                     q = round7.numeric_question(c, t_date, h, role, rank, bg(c["key"], ""))
-                    questions.append({**q, "id": r9_id(q["id"], "numeric"), "split": split_of(t_date)})
-                    if role == "primary":
+                    questions.append({**q, "id": r9_id(q["id"], "numeric", id_prefix), "split": split_fn(t_date)})
+                    if role == "primary" and mc_twins:
                         m = round7.mc_question(c, t_date, h, bg(c["key"], ""))
-                        questions.append({**m, "id": r9_id(m["id"], "mc"), "role": "primary", "rank": rank,
-                                          "split": split_of(t_date)})
-            print(f"T {t_date} ({split_of(t_date)}) h {h}: {len(prim)} numeric + MC twins, {len(back)} backup "
+                        questions.append({**m, "id": r9_id(m["id"], "mc", id_prefix), "role": "primary", "rank": rank,
+                                          "split": split_fn(t_date)})
+            print(f"T {t_date} ({split_fn(t_date)}) h {h}: {len(prim)} numeric{' + MC twins' if mc_twins else ''}, {len(back)} backup "
                   f"(requests {http.requests}, cache hits {http.cache_hits})", flush=True)
-    return {"round": 9, "plan": "PLAN-technique-screen.md", "self_made": True,
+    return {"round": round_no, "plan": plan, "self_made": True,
             "dataset_commit": meta["dataset_commit"], "freeze_from": "2026-08-01",
             "source_items_sha256": meta["sha256"],
             "data_research_sha256": hashlib.sha256(Path(dr.__file__).read_bytes()).hexdigest(),
-            "t_dates": [d.isoformat() for d in T_DATES],
-            "screen_dates": [d.isoformat() for d in T_DATES if split_of(d) == "screen"],
-            "confirm_dates": [d.isoformat() for d in T_DATES if split_of(d) == "confirm"],
+            "t_dates": [d.isoformat() for d in t_dates],
+            "screen_dates": [d.isoformat() for d in t_dates if split_fn(d) == "screen"],
+            "confirm_dates": [d.isoformat() for d in t_dates if split_fn(d) == "confirm"],
             "excluded": {k: dict(v) for k, v in sorted(excluded.items())},
             "sha256": fetch.list_hash(questions), "questions": questions}
 
@@ -233,6 +240,10 @@ def launch_problems(control: str, arm: str) -> list[str]:
     for key in ("questions_sha256", "data_block", "forecaster", "effort"):
         if c.get(key) != a.get(key):
             out.append(f"{key} differs: {c.get(key)!r} vs {a.get(key)!r}")
+    for name, lines in (("control", c), ("arm", a)):  # batches from before these lines ran with the template
+        if lines.get("numeric_percentiles", "6") != "6" or lines.get("numeric_tail_floor", "0") not in ("0", "0.0"):
+            out.append(f"{name} ran with live numeric settings (NUMERIC_PERCENTILES {lines.get('numeric_percentiles')}, "
+                       f"NUMERIC_TAIL_FLOOR {lines.get('numeric_tail_floor')}); arms must set the prompt")
     return out
 
 
