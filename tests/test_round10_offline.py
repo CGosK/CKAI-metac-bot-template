@@ -108,3 +108,22 @@ def test_rule_step_treats_unscored_as_not_passing(tmp_path, monkeypatch):
     round10.main()
     out = json.loads((tmp_path / "round10-transfer-rule.json").read_text())
     assert "failed or wasn't scored" in out["verdict"]
+
+
+def test_family_rules_on_known_titles():
+    from backtest import families
+
+    cases = {
+        "What will be Donald Trump's approval rating on June 14, 2026?": "polls",
+        "Which party will win the most votes in Spain's November 29, 2026 general election?": "elections",
+        "Will the Cannes Film Festival publish its 2026 official selection before April 10, 2026?": "culture_sports",
+        "How many jobs will the U.S. economy add in November 2026?": "macro",
+        "Will Tesla obtain a California DMV driverless-testing or deployment permit before September 1, 2026?": "ai_tech",
+        "What will be the price of Brent crude on August 28, 2026?": "markets",
+        "How many mass shootings will the U.S. experience in October 2026?": "counts",
+        "Will Ekrem İmamoğlu be convicted of a crime during Q4 2026?": "events",
+        "What will Salesforce report for GAAP diluted EPS for Q3 FY2027?": "corporate",
+    }
+    for title, family in cases.items():
+        assert families.classify(title) == family, title
+    assert families.template_key("Jobs added in August 2026?") == families.template_key("Jobs added in July 2026?")
