@@ -1,6 +1,7 @@
 """
 Round 10 (benchmarks/PLAN-round10.md v2, local): does round 9b's numeric gain survive live bounds? No model calls.
 
+    uv run python -m backtest.round10 sample                   # 2b: the seeded sample (refuses to overwrite)
     uv run python -m backtest.round10 oor                      # 2b: live out-of-range rate from the page reads
     uv run python -m backtest.round10 breakeven --round 9      # 2a on round 9's numeric confirmation
     uv run python -m backtest.round10 breakeven --round 9b     # 2a on round 9b (after it resolves, Dec 14)
@@ -59,6 +60,34 @@ def read_result(text: str) -> dict:
     value = float(m["num"]) * _SCALE.get(m["suffix"] or "", 1.0)
     side = {"More than ": "above", "Less than ": "below"}.get(m["side"] or "", None)
     return {"status": "beyond" if side else "value", "side": side, "value": value}
+
+
+SNAPSHOT = DATA / "closed-2026-11-27.json"
+ALLOCATION = {"spring-aib-2026": 26, "summer-futureeval-2026": 29, "fall-futureeval-2026": 5}
+
+
+def draw_sample(snapshot: Path = SNAPSHOT, seed: str = "round10-oor", allocation: dict = ALLOCATION) -> dict:
+    """The 2b sample: resolved continuous and discrete questions per season, sorted by question id, then
+    random.Random(seed).sample per season in the allocation's order (proportional to the pools 101/113/19)."""
+    d = json.loads(snapshot.read_text())
+    pool: dict[str, list] = {}
+    for q in d["questions"]:
+        x = q["data"]
+        if q["kind"] in ("NumericQuestion", "DiscreteQuestion") and x["state"] == "resolved":
+            pool.setdefault(q["tournament"], []).append(q)
+    rng = random.Random(seed)
+    sample = []
+    for t, k in allocation.items():
+        for q in rng.sample(sorted(pool[t], key=lambda q: q["data"]["id_of_question"]), k):
+            x = q["data"]
+            sample.append({"tournament": t, "kind": q["kind"], "question_id": x["id_of_question"],
+                           "post_id": x["id_of_post"], "url": x["page_url"], "title": x["question_text"],
+                           "lower_bound": x["lower_bound"], "upper_bound": x["upper_bound"],
+                           "open_lower_bound": x["open_lower_bound"], "open_upper_bound": x["open_upper_bound"],
+                           "zero_point": x.get("zero_point"), "unit": x.get("unit_of_measure")})
+    return {"plan": "benchmarks/PLAN-round10.md v2, section 2b", "seed": seed,
+            "pool_sizes": {t: len(v) for t, v in pool.items()}, "allocation": allocation,
+            "snapshot": "backtest/data/" + snapshot.name, "items": sample}
 
 
 def clopper_pearson(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
@@ -131,10 +160,16 @@ def oor(sample_path: Path = SAMPLE, reads_path: Path = READS) -> dict:
     for kind in sorted({r["kind"] for r in rows}):
         s = [r for r in scored if r["kind"] == kind]
         by_kind[kind] = {"scored": len(s), "beyond": sum(r["status"] == "beyond" for r in s)}
+    cont = [r for r in scored if r["kind"] == "NumericQuestion"]
+    k_cont = sum(r["status"] == "beyond" for r in cont)
     return {"sample": str(sample_path.name), "seed": sample["seed"], "drawn": len(items),
             "annulled": sum(r["status"] == "annulled" for r in rows),
             "unreadable": [r["i"] for r in rows if r["status"] == "unreadable"],
             "scored": n, "beyond": k, "rate": k / n if n else None, "ci95_exact": clopper_pearson(k, n) if n else None,
+            # num11 and the floor apply to continuous questions only (ckai_bot.py, numeric_tails.py); the rule
+            # uses the pooled rate above (pre-registered, and more cautious here)
+            "continuous": {"scored": len(cont), "beyond": k_cont, "rate": k_cont / len(cont) if cont else None,
+                           "ci95_exact": clopper_pearson(k_cont, len(cont)) if cont else None},
             "beyond_items": [{"i": r["i"], "post_id": r["post_id"], "result": r["result"], "side": r["side"],
                               "open_side": r["open_side"]} for r in beyond],
             "by_season": by_season, "by_kind": by_kind, "rows": rows}
@@ -188,7 +223,7 @@ def breakeven(which: str, floor: float = FLOOR, pool: str = "median", k: int = 3
         by_cluster[r["cluster"]].append(r)
     clusters = sorted(by_cluster)
     rng = random.Random(SEED)
-    draws, undefined = [], 0
+    draws, undefined, capped = [], 0, 0
     for _ in range(boot):
         rs = [r for c in (rng.choice(clusters) for _ in clusters) for r in by_cluster[c]]
         e = estimate(rs)
@@ -196,19 +231,27 @@ def breakeven(which: str, floor: float = FLOOR, pool: str = "median", k: int = 3
             undefined += 1
         else:
             draws.append(e["breakeven_rate"])
+            capped += e["breakeven_rate"] == 1.0
     draws.sort()
     ci = [draws[int(0.025 * len(draws))], draws[int(0.975 * len(draws)) - 1]] if draws else None
     return {"round": which, "control": control, "arm": arm, "floor": floor, "pool": pool, "k": k,
             "items": len(rows), "clusters": len(clusters), **point,
-            "bootstrap": {"draws": boot, "ci95": ci, "undefined_draws": undefined, "seed": SEED}}
+            "bootstrap": {"draws": boot, "ci95": ci, "undefined_draws": undefined, "seed": SEED,
+                          # resamples where out-of-range items didn't lose on average are set to 1.0 (no
+                          # out-of-range share makes the arm lose), so an upper end of 1.0 is a cap, not an estimate
+                          "share_at_cap": capped / boot}}
 
 
 def rule(oor_result: dict, be: dict, round9b_passes: bool | None) -> dict:
+    """round9b_passes: True, False (failed or "scored": false), or None (no score file yet)."""
     rate, r_star = oor_result["rate"], be["breakeven_rate"]
     if round9b_passes is None:
         verdict = "round 9b not scored yet"
     elif not round9b_passes:
-        verdict = "round 9b failed: the template stays (the transfer check doesn't apply)"
+        verdict = "round 9b failed or wasn't scored: the template stays (the transfer check doesn't apply)"
+    elif r_star is None:
+        verdict = ("round 9b passed with no out-of-range outcomes, so it gives no break-even and no evidence of "
+                   "out-of-range losses: round 9b's decision stands (round 9's break-even is the reference)")
     elif rate > r_star:
         verdict = "round 9b passed, but the live out-of-range rate is above the break-even: the gain may not transfer; recommend keeping the template"
     else:
@@ -219,10 +262,18 @@ def rule(oor_result: dict, be: dict, round9b_passes: bool | None) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("step", choices=["oor", "breakeven", "rule"])
+    parser.add_argument("step", choices=["sample", "oor", "breakeven", "rule"])
     parser.add_argument("--round", default="9", choices=["9", "9b"])
     args = parser.parse_args()
     OUT.mkdir(exist_ok=True)
+    if args.step == "sample":  # reproduces the saved sample; never overwrites it
+        drawn = draw_sample()
+        if SAMPLE.exists():
+            same = json.loads(SAMPLE.read_text())["items"] == drawn["items"]
+            raise SystemExit(f"{SAMPLE.name} exists; a fresh draw {'matches' if same else 'DIFFERS FROM'} it")
+        SAMPLE.write_text(json.dumps(drawn, indent=1))
+        print(f"wrote {SAMPLE} ({len(drawn['items'])} items)")
+        return
     if args.step == "oor":
         result = oor()
         path = OUT / "round10-oor.json"
@@ -236,7 +287,10 @@ def main() -> None:
             raise SystemExit("run `breakeven --round 9b` first (after round 9b resolves)")
         be = json.loads(be_path.read_text())
         scored = OUT / f"round9b-r9b-t0-vs-r9b-t1-f{FLOOR}-median-k3.json"
-        passes = json.loads(scored.read_text()).get("passes") if scored.exists() else None
+        passes = None
+        if scored.exists():
+            primary = json.loads(scored.read_text())
+            passes = bool(primary.get("scored")) and bool(primary.get("passes"))
         result = rule(o, be, passes)
         path = OUT / "round10-transfer-rule.json"
     path.write_text(json.dumps(result, indent=1, default=str))

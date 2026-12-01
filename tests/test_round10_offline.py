@@ -88,3 +88,23 @@ def test_exponential_tails_keep_tail_mass_and_validate():
     xs = [i / 2 for i in range(201)]
     NumericDistribution.from_question([Percentile(value=x, percentile=h) for x, h in zip(xs, t1)], nq)
     assert round9_offline.exp_tails(q, [[0.1, 0.0], *pct[1:]]) is None  # p10 at a bound keeps T0
+
+
+def test_transfer_rule_edge_cases():
+    oor = {"rate": 0.055, "ci95_exact": [0.01, 0.15]}
+    no_out = {"breakeven_rate": None, "bootstrap": {"ci95": None}, "round": "9b"}
+    assert "stands" in round10.rule(oor, no_out, True)["verdict"]  # no out-of-range items: no crash
+    assert "not scored yet" in round10.rule(oor, no_out, None)["verdict"]
+
+
+def test_rule_step_treats_unscored_as_not_passing(tmp_path, monkeypatch):
+    monkeypatch.setattr(round10, "OUT", tmp_path)
+    (tmp_path / "round10-oor.json").write_text(json.dumps({"rate": 0.05, "ci95_exact": [0.01, 0.15]}))
+    (tmp_path / "round10-breakeven-r9b.json").write_text(
+        json.dumps({"breakeven_rate": 0.5, "bootstrap": {"ci95": [0.2, 1.0]}, "round": "9b"}))
+    (tmp_path / f"round9b-r9b-t0-vs-r9b-t1-f{round10.FLOOR}-median-k3.json").write_text(
+        json.dumps({"scored": False, "why": "parse failures"}))
+    monkeypatch.setattr(sys, "argv", ["round10", "rule"])
+    round10.main()
+    out = json.loads((tmp_path / "round10-transfer-rule.json").read_text())
+    assert "failed or wasn't scored" in out["verdict"]
