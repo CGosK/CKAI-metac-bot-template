@@ -61,14 +61,16 @@ import asyncio
 import contextvars
 import json
 import logging
+import math
 import os
 import random
+import re
 import signal
 import sys
 import threading
 import time
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -629,6 +631,10 @@ class CkaiBot(FallTemplateBot2026):
         self._prompt_version = prompt_version()
         self._prompt_evidence = prompt_evidence()
         self._reverse_binary = False  # backtest only (round 4, X1): ask for P(No) instead
+        # Per run: questions researched, and those whose research raised (AskNews
+        # out of quota, for example); main() alarms on the second.
+        self.research_count = 0
+        self.research_failures: list[str] = []
         if self._wiki_mode != "off":
             helper = make_llm(
                 _env("WIKI_HELPER_MODEL") or DEFAULT_WIKI_HELPER, temperature=0, purpose="wiki_helper"
@@ -708,6 +714,7 @@ class CkaiBot(FallTemplateBot2026):
         """The template's research, which no longer fails the question when it
         raises, plus Wikipedia per WIKI_RESEARCH."""
         failed = False
+        self.research_count += 1
         try:
             research = await super().run_research(question)
         except (ClaudeCliRefused, ClaudeCliCallFailed):
@@ -718,6 +725,7 @@ class CkaiBot(FallTemplateBot2026):
                 f"{exc.__class__.__name__}: {str(exc)[:300]}"
             )
             research, failed = "", True
+            self.research_failures.append(f"{question.page_url} ({exc.__class__.__name__})")
         if self._wiki is None:
             return research
         if self._wiki_mode == "fallback" and not (
@@ -923,9 +931,207 @@ class CkaiBot(FallTemplateBot2026):
 
 TOURNAMENT_URLS = {
     "tournament": "https://www.metaculus.com/futureeval/",
+    "futureeval": "https://www.metaculus.com/futureeval/",
+    "minibench": "https://www.metaculus.com/tournament/minibench/",
     "metaculus_cup": "https://www.metaculus.com/tournaments/",
     "test_questions": "https://www.metaculus.com/tournament/bot-testing-area/",
 }
+
+# ------------------------------------------------------------------ season operations
+
+# Which tournaments each run mode forecasts. "tournament" (both) is the template's
+# mode; the scheduled workflows use "futureeval" and "minibench", one each, so a
+# MiniBench burst can't hold up FutureEval's short windows.
+TOURNAMENT_MODES: dict[str, tuple[str, ...]] = {
+    "tournament": ("futureeval", "minibench"),
+    "futureeval": ("futureeval",),
+    "minibench": ("minibench",),
+    "metaculus_cup": ("metaculus_cup",),
+}
+
+# Overrides for forecasting-tools' built-in tournament ids, so a season can start
+# before Metaculus's template update moves them (Fall 2026: the first question
+# opened Sep 28; the lock moved to the Fall ids on Oct 15).
+TOURNAMENT_ID_VARS = {
+    "futureeval": "AI_COMPETITION_ID",
+    "minibench": "MINIBENCH_ID",
+    "metaculus_cup": "METACULUS_CUP_ID",
+}
+_TOURNAMENT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+def tournament_id(kind: str) -> int | str:
+    """The tournament to forecast for "futureeval", "minibench" or
+    "metaculus_cup": its variable if set (a number or a slug), else the library's
+    current id. Raises ValueError on a malformed value."""
+    var = TOURNAMENT_ID_VARS[kind]
+    raw = _env(var)
+    if raw is None:
+        return {
+            "futureeval": MetaculusClient.CURRENT_AI_COMPETITION_ID,
+            "minibench": MetaculusClient.CURRENT_MINIBENCH_ID,
+            "metaculus_cup": MetaculusClient.CURRENT_METACULUS_CUP_ID,
+        }[kind]
+    if not _TOURNAMENT_ID.fullmatch(raw):
+        raise ValueError(f"{var} must be a tournament number or slug (a-z, 0-9, hyphens); got {raw!r}")
+    return int(raw) if raw.isdigit() else raw
+
+
+# Coverage: a question open this long without a forecast from this account has
+# missed about 9 runs on a 5-minute schedule; one closing this soon is about to
+# be lost. Real questions are open 1.5 hours (Spring 2026) or 3 hours (Summer, Fall).
+COVERAGE_AFTER_OPEN = timedelta(minutes=45)
+COVERAGE_BEFORE_CLOSE = timedelta(minutes=30)
+
+
+def coverage_misses(questions: Sequence[MetaculusQuestion], now: datetime) -> list[MetaculusQuestion]:
+    """Open questions this account hasn't forecast that should have a forecast by now."""
+    misses = []
+    for q in questions:
+        if q.already_forecasted:
+            continue
+        opened, closes = _as_utc(q.open_time), _as_utc(q.close_time)
+        if (opened is not None and now - opened >= COVERAGE_AFTER_OPEN) or (
+            closes is not None and closes - now <= COVERAGE_BEFORE_CLOSE
+        ):
+            misses.append(q)
+    return misses
+
+
+# A stale FutureEval id (last season's) lists no open questions, so the coverage
+# check alone would stay quiet all season. The heartbeat measures time since the
+# tournament's latest event, a question opening or closing (a practice question
+# opens weeks before the season, so open times alone would alarm before every
+# season start). In 2026 the longest such quiet spell before a new question was
+# 104 hours (Spring), so 6 days means the id is likely wrong, or the season is over:
+# turn the schedules off between seasons. MiniBench's slug doesn't change between
+# seasons, and its rounds leave gaps of a week or more, so it isn't checked.
+STALE_TOURNAMENT_AFTER = timedelta(days=6)
+HEARTBEAT_KINDS = ("futureeval",)
+
+
+def newest_question_time(client: MetaculusClient, tid: int | str, now: datetime) -> datetime | None:
+    """The tournament's latest event before now (a question opening, or closing) among
+    its most recently published questions (one page, any status); a future open time
+    (an upcoming question) counts as fresh. None if it has no questions."""
+    api_filter = ApiFilter(allowed_tournaments=[tid], group_question_mode="unpack_subquestions")
+    questions = asyncio.run(client.get_questions_matching_filter(api_filter))
+    times = [_as_utc(q.open_time) for q in questions]
+    times += [c for c in (_as_utc(q.close_time) for q in questions) if c is not None and c <= now]
+    times = [t for t in times if t is not None]
+    return max(times) if times else None
+
+
+def check_coverage(client: MetaculusClient, kinds: Sequence[str], now: datetime) -> list[str]:
+    """One alarm line per missed question, per tournament whose listing failed, and
+    per checked tournament with no new question for STALE_TOURNAMENT_AFTER."""
+    alarms = []
+    for kind in kinds:
+        tid = tournament_id(kind)
+        try:
+            questions = client.get_all_open_questions_from_tournament(tid)
+        except Exception as exc:
+            alarms.append(f"Coverage check couldn't list {kind} ({tid}): {exc.__class__.__name__}")
+            continue
+        for q in coverage_misses(questions, now):
+            alarms.append(
+                f"No forecast on {kind} question {q.page_url} "
+                f"(opened {_as_utc(q.open_time)}, closes {_as_utc(q.close_time)})"
+            )
+        if kind in HEARTBEAT_KINDS and not questions:
+            try:
+                newest = newest_question_time(client, tid, now)
+            except Exception as exc:
+                alarms.append(f"Couldn't read {kind} ({tid})'s newest question: {exc.__class__.__name__}")
+                continue
+            if newest is None or now - newest > STALE_TOURNAMENT_AFTER:
+                var = TOURNAMENT_ID_VARS[kind]
+                alarms.append(
+                    f"{kind} tournament {tid} has had no new question for over "
+                    f"{STALE_TOURNAMENT_AFTER.days} days (newest opened {newest}); is {var} the current season?"
+                )
+    return alarms
+
+
+# Credits: the OpenRouter key's remaining limit, read before forecasting. Amounts
+# stay out of the log (Actions logs are public); the status words are enough.
+OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
+CREDIT_WARN_SHARE = 0.2
+DEFAULT_CREDIT_FLOOR_USD = 5.0
+
+
+def credit_floor() -> float:
+    """CREDIT_FLOOR_USD, or the default. A malformed value falls back to the default
+    with an error annotation: a typo there shouldn't stop the bot forecasting."""
+    raw = _env("CREDIT_FLOOR_USD")
+    if raw is None:
+        return DEFAULT_CREDIT_FLOOR_USD
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not (math.isfinite(value) and value >= 0):
+        annotate(
+            "error",
+            f"CREDIT_FLOOR_USD must be a plain number of dollars, 0 or more (for example 5); "
+            f"using {DEFAULT_CREDIT_FLOOR_USD:g}.",
+        )
+        return DEFAULT_CREDIT_FLOOR_USD
+    return value
+
+
+def fetch_openrouter_key_info(api_key: str) -> dict:
+    import requests
+
+    response = requests.get(OPENROUTER_KEY_URL, headers={"Authorization": f"Bearer {api_key}"}, timeout=20)
+    response.raise_for_status()
+    data = response.json().get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def credit_status(info: dict, floor: float) -> tuple[str, str]:
+    """("stop" | "warn" | "ok" | "unknown", a message without amounts)."""
+    remaining, limit = info.get("limit_remaining"), info.get("limit")
+    if not isinstance(remaining, (int, float)):
+        return "unknown", "OpenRouter key reports no spending limit; credit can't be checked from the key."
+    if remaining < floor:
+        return "stop", "OpenRouter credit is below CREDIT_FLOOR_USD; not forecasting. Top up or raise the key's limit."
+    if isinstance(limit, (int, float)) and limit > 0 and remaining < CREDIT_WARN_SHARE * limit:
+        return "warn", f"OpenRouter credit is below {CREDIT_WARN_SHARE:.0%} of the key's limit."
+    return "ok", "OpenRouter credit is above the warning level."
+
+
+def check_credit(floor: float) -> tuple[str, str]:
+    """Reads the key's status; a failed read is "unknown", never a stop."""
+    key = _env("OPENROUTER_API_KEY")
+    if key is None:
+        return "unknown", "OPENROUTER_API_KEY isn't set; credit not checked."
+    try:
+        info = fetch_openrouter_key_info(key)
+    except Exception as exc:
+        return "unknown", f"Couldn't read the OpenRouter key's status ({exc.__class__.__name__}); credit not checked."
+    return credit_status(info, floor)
+
+
+def annotate(level: str, message: str) -> None:
+    """A log line plus a GitHub Actions annotation, which shows on the run page."""
+    (logger.error if level == "error" else logger.warning)(message)
+    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::{level}::{escaped}", flush=True)
+
+
+MAX_ANNOTATIONS = 8  # GitHub shows 10 error annotations per step; leave room for one from startup
+
+
+def annotate_all(level: str, messages: Sequence[str]) -> None:
+    """Every message in the log; at most MAX_ANNOTATIONS on the run page, then a count."""
+    for message in messages[:MAX_ANNOTATIONS]:
+        annotate(level, message)
+    rest = messages[MAX_ANNOTATIONS:]
+    for message in rest:
+        (logger.error if level == "error" else logger.warning)(message)
+    if rest:
+        annotate(level, f"... and {len(rest)} more (see the log)")
 
 
 def build_bot(publish: bool, forecaster_models: list[str]) -> CkaiBot:
@@ -958,8 +1164,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the CKAI forecasting bot")
     parser.add_argument(
         "--mode",
-        choices=["tournament", "metaculus_cup", "test_questions", "closed_questions"],
+        choices=["tournament", "futureeval", "minibench", "metaculus_cup", "test_questions", "closed_questions"],
         default="tournament",
+        help="tournament = FutureEval then MiniBench (the template's mode); futureeval or minibench = one of them",
     )
     parser.add_argument(
         "--dry-run",
@@ -987,7 +1194,9 @@ def main() -> None:
         "--results", type=Path, default=None, help="closed_questions mode: write one JSON line per question here"
     )
     args = parser.parse_args()
-    run_mode: Literal["tournament", "metaculus_cup", "test_questions", "closed_questions"] = args.mode
+    run_mode: Literal[
+        "tournament", "futureeval", "minibench", "metaculus_cup", "test_questions", "closed_questions"
+    ] = args.mode
     dry_run = args.dry_run or (_env("DRY_RUN") or "").lower() in TRUE_VALUES
     publish = not dry_run
     if args.max_questions is not None and (run_mode != "test_questions" or args.max_questions < 1):
@@ -1012,8 +1221,13 @@ def main() -> None:
         effort = reasoning_effort()  # checked even if FORECASTER_MODELS is unset
         wiki_mode = wiki_research_mode()
         max_tokens = forecaster_max_tokens(effort)
+        floor = credit_floor()
+        tournaments = {kind: tournament_id(kind) for kind in TOURNAMENT_MODES.get(run_mode, ())}
     except ValueError as exc:
         sys.exit(str(exc))
+    for kind, tid in tournaments.items():
+        source = TOURNAMENT_ID_VARS[kind] if _env(TOURNAMENT_ID_VARS[kind]) else "forecasting-tools default"
+        logger.info(f"{kind} tournament: {tid} ({source})")
     if effort:
         logger.info(f"Reasoning effort for OpenRouter forecasters: {effort}")
     if max_tokens:
@@ -1030,6 +1244,14 @@ def main() -> None:
             sys.exit("METACULUS_TOKEN is missing; it's needed to read the questions.")
     else:
         check_environment(strict=True)
+        status, message = check_credit(floor)
+        if status == "stop":
+            annotate("error", message)
+            sys.exit(1)
+        if status == "warn" or (status == "unknown" and publish):
+            annotate("warning", message)  # unknown: the guard is off for this run
+        else:
+            logger.info(message)
     print_startup_banner(run_mode, will_publish=publish)
 
     forecaster_models = parse_model_list(_env("FORECASTER_MODELS"))
@@ -1052,10 +1274,20 @@ def main() -> None:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, _interrupt)
     try:
-        reports = _run(bot, client, run_mode, args.max_questions, drill)
+        reports = _run(bot, client, run_mode, args.max_questions, drill, tournaments)
     except KeyboardInterrupt:
         kill_running_calls()
         raise
+
+    # Alarms fail the run (after everything is posted), so GitHub emails.
+    alarms = [f"Research failed, forecast without it: {u}" for u in bot.research_failures]
+    if publish and run_mode in ("tournament", "futureeval", "minibench"):
+        alarms += check_coverage(client, TOURNAMENT_MODES[run_mode], datetime.now(timezone.utc))
+    logger.info(
+        f"Research this run: {bot.research_count} questions, {len(bot.research_failures)} failed "
+        f"(RESEARCHER_MODEL={_env('RESEARCHER_MODEL') or 'library default'})"
+    )
+    annotate_all("error", alarms)
 
     bot.log_report_summary(reports)
     print_run_summary_banner(
@@ -1063,6 +1295,8 @@ def main() -> None:
         will_publish=publish,
         tournament_url=TOURNAMENT_URLS.get(run_mode),
     )
+    if alarms:
+        sys.exit(1)
 
 
 def _interrupt(signum, frame) -> None:  # noqa: ARG001
@@ -1092,6 +1326,7 @@ def _run(
     run_mode: str,
     max_questions: int | None,
     drill: DrillOptions | None = None,
+    tournaments: dict[str, int | str] | None = None,
 ) -> list:
     if run_mode == "closed_questions":
         if drill is None:
@@ -1110,22 +1345,13 @@ def _run(
         if drill.results is not None:
             write_drill_results(drill.results, picked, reports)
         return reports
-    if run_mode == "tournament":
-        reports = asyncio.run(
-            bot.forecast_on_tournament(
-                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
-            )
-        )
-        reports += asyncio.run(
-            bot.forecast_on_tournament(client.CURRENT_MINIBENCH_ID, return_exceptions=True)
-        )
-    elif run_mode == "metaculus_cup":
-        bot.skip_previously_forecasted_questions = False
-        reports = asyncio.run(
-            bot.forecast_on_tournament(
-                client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
-            )
-        )
+    if run_mode in TOURNAMENT_MODES:
+        ids = tournaments if tournaments is not None else {k: tournament_id(k) for k in TOURNAMENT_MODES[run_mode]}
+        if run_mode == "metaculus_cup":
+            bot.skip_previously_forecasted_questions = False
+        reports = []
+        for kind in TOURNAMENT_MODES[run_mode]:
+            reports += asyncio.run(bot.forecast_on_tournament(ids[kind], return_exceptions=True))
     elif max_questions is not None:
         bot.skip_previously_forecasted_questions = False
         # Fetched outside asyncio.run: the client runs its own event loop.

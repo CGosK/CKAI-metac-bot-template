@@ -69,6 +69,7 @@ jobs:
           PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}
           REASONING_EFFORT: ${{ vars.REASONING_EFFORT }}
           FORECASTER_MAX_TOKENS: ${{ vars.FORECASTER_MAX_TOKENS }}
+          CREDIT_FLOOR_USD: ${{ vars.CREDIT_FLOOR_USD }}
           DRY_RUN: ${{ inputs.dry_run }}
           MAX_QUESTIONS: ${{ inputs.max_questions }}
       - name: Save dry-run reports

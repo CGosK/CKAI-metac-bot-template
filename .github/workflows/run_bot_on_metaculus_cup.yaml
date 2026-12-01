@@ -54,3 +54,6 @@ jobs:
           PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}
           REASONING_EFFORT: ${{ vars.REASONING_EFFORT }}
           FORECASTER_MAX_TOKENS: ${{ vars.FORECASTER_MAX_TOKENS }}
+          # Season operations: tournament id override and the credit floor
+          METACULUS_CUP_ID: ${{ vars.METACULUS_CUP_ID }}
+          CREDIT_FLOOR_USD: ${{ vars.CREDIT_FLOOR_USD }}

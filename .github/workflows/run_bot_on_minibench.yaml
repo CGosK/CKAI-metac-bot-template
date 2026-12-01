@@ -1,0 +1,66 @@
+name: Forecast on MiniBench questions
+
+on:
+  workflow_dispatch:
+  # Schedule is off until the season opens. To turn it on, uncomment the two lines
+  # below. Every run publishes forecasts to MiniBench (two-week rounds, questions
+  # open about 3 hours, up to about 10 at once). Its own concurrency group keeps a
+  # burst here from holding up the FutureEval workflow.
+  # Kill switch: gh workflow disable "Forecast on MiniBench questions"
+  # schedule:
+  #   - cron: "4-59/5 * * * *" # every 5 min, offset from the FutureEval runs; already-forecasted questions are skipped
+
+# Add concurrency group to prevent parallel runs
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+
+# Daily job to run the simple forecast bot
+jobs:
+  forecast_job:
+    runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
+    timeout-minutes: 40 # a hung run would otherwise hold the concurrency group for 6 hours
+    steps: # sets up the steps that will be run in order
+      # setup repository with all necessary dependencies - keep as is
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Run bot
+        run: |
+          uv run python ckai_bot.py --mode minibench
+        # this reads the environment variables from the github repository.
+        # Store under Settings --> Secrets and variables --> Actions
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }} # replace this with the name of the variable under which you stored your own Metaculus token
+          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          # CKAI bot model choices: set under Settings -> Secrets and variables -> Actions -> Variables
+          FORECASTER_MODELS: ${{ vars.FORECASTER_MODELS }}
+          # MINIBENCH_* override the shared setting for MiniBench only (for example to keep
+          # AskNews's monthly quota for FutureEval); unset, the shared one applies.
+          RESEARCHER_MODEL: ${{ vars.MINIBENCH_RESEARCHER_MODEL || vars.RESEARCHER_MODEL }}
+          SUMMARIZER_MODEL: ${{ vars.SUMMARIZER_MODEL }}
+          PARSER_MODEL: ${{ vars.PARSER_MODEL }}
+          WIKI_RESEARCH: ${{ vars.MINIBENCH_WIKI_RESEARCH || vars.WIKI_RESEARCH }}
+          WIKI_HELPER_MODEL: ${{ vars.WIKI_HELPER_MODEL }}
+          PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}
+          REASONING_EFFORT: ${{ vars.REASONING_EFFORT }}
+          FORECASTER_MAX_TOKENS: ${{ vars.FORECASTER_MAX_TOKENS }}
+          # Season operations: tournament id override and the credit floor
+          MINIBENCH_ID: ${{ vars.MINIBENCH_ID }}
+          CREDIT_FLOOR_USD: ${{ vars.CREDIT_FLOOR_USD }}

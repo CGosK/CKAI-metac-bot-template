@@ -2,10 +2,14 @@ name: Forecast on new AI tournament questions
 
 on:
   workflow_dispatch:
-  # Schedule is off until the January season opens. To turn it on, uncomment the
-  # two lines below. Every run publishes forecasts to the live tournament.
+  # Schedule is off until the season opens. To turn it on, uncomment the two lines
+  # below. Every run publishes forecasts to the live FutureEval tournament.
+  # Questions are open only 1.5 to 3 hours and GitHub drops many scheduled runs,
+  # so this runs every 5 minutes (GitHub's shortest interval). MiniBench has its
+  # own workflow and concurrency group, so its bursts can't hold this one up.
+  # Kill switch: gh workflow disable "Forecast on new AI tournament questions"
   # schedule:
-  #   - cron: "7,27,47 * * * *" # every 20 min, offset off the hour. Make sure to skip already-forecasted questions!
+  #   - cron: "2-59/5 * * * *" # every 5 min, offset off the hour; already-forecasted questions are skipped
 
 # Add concurrency group to prevent parallel runs
 concurrency:
@@ -17,6 +21,7 @@ concurrency:
 jobs:
   forecast_job:
     runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
+    timeout-minutes: 40 # a hung run would otherwise hold the concurrency group for 6 hours
     steps: # sets up the steps that will be run in order
       # setup repository with all necessary dependencies - keep as is
       - name: Check out repository
@@ -32,7 +37,7 @@ jobs:
         run: uv sync --locked
       - name: Run bot
         run: |
-          uv run python ckai_bot.py --mode tournament
+          uv run python ckai_bot.py --mode futureeval
         # this reads the environment variables from the github repository.
         # Store under Settings --> Secrets and variables --> Actions
         env:
@@ -55,3 +60,6 @@ jobs:
           PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}
           REASONING_EFFORT: ${{ vars.REASONING_EFFORT }}
           FORECASTER_MAX_TOKENS: ${{ vars.FORECASTER_MAX_TOKENS }}
+          # Season operations: tournament id override and the credit floor
+          AI_COMPETITION_ID: ${{ vars.AI_COMPETITION_ID }}
+          CREDIT_FLOOR_USD: ${{ vars.CREDIT_FLOOR_USD }}
