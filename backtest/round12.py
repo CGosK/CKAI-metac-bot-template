@@ -260,6 +260,41 @@ def matches_at(row: dict, threshold: float) -> list[dict]:
     return [c for c in row["candidates"] if c["cosine"] >= threshold][:MAX_MATCHES]
 
 
+def gapcheck() -> dict:
+    """Known date vs ForecastBench's resolution_date on the Metaculus and Manifold test questions' No outcomes."""
+    pool = load_pool()
+    rows = []
+    for t in test_questions():
+        if t["source"] not in ("metaculus", "manifold"):
+            continue
+        p = pool[(t["source"], t["id"])]
+        rows.append({"id": t["id"], "outcome": t["outcome"], "question": t["question"], "resolution_date":
+                     p["resolution_date"], "close": p["close"], "text_deadline": p["text_deadline"],
+                     "known_date": p["known_date"]})
+    no = [r for r in rows if r["outcome"] == 0]
+    return {"tests": len(rows), "no_outcomes": len(no),
+            "known_later_than_resolution_date": sum(r["resolution_date"] < r["known_date"] for r in no),
+            "no_parsed_deadline": [r for r in no if r["text_deadline"] is None]}
+
+
+def draw_pairs(pool_result: dict, seed: str = "round12-pairs", per_band: int = 20) -> dict:
+    """The relevance-labelling pairs: per_band random (test, candidate) pairs from each cosine band."""
+    tests = {(t["source"], t["id"]): t for t in test_questions()}
+    edges = list(CUTOFFS) + [1.01]
+    allpairs = [{"test_id": r["id"], "test": tests[(r["source"], r["id"])]["question"], "match": c["question"],
+                 "cosine": c["cosine"]} for r in pool_result["tests"] for c in r["candidates"]]
+    rng = random.Random(seed)
+    out, pop = [], {}
+    for lo, hi in zip(edges, edges[1:]):
+        band = [p for p in allpairs if lo <= p["cosine"] < hi]
+        pop[f"{lo}-{hi}"] = len(band)
+        out += [{**p, "band": f"{lo}-{hi}"} for p in rng.sample(band, min(per_band, len(band)))]
+    rng.shuffle(out)
+    for i, p in enumerate(out):
+        p["n"] = i
+    return {"seed": seed, "band_population": pop, "pairs": out}
+
+
 # ---------------------------------------------------------------- threshold (blind relevance labels)
 
 PAIRS = DATA / "round12-pairs.json"
@@ -418,7 +453,7 @@ def f1(thr: float) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("step", choices=["pool", "threshold", "f1"])
+    parser.add_argument("step", choices=["pool", "gapcheck", "pairs", "threshold", "f1"])
     args = parser.parse_args()
     OUT.mkdir(exist_ok=True)
     if args.step == "pool":
@@ -432,6 +467,16 @@ def main() -> None:
             print(f"cut {cut}: {len(m)} matched test questions, "
                   f"{len({r['group'] for r in m})} groups, close after snapshot {sum(r['close_after_snapshot'] for r in m)}")
         print(f"wrote {path}")
+    elif args.step == "gapcheck":
+        result = gapcheck()
+        (OUT / "round12-gapcheck.json").write_text(json.dumps(result, indent=1))
+        print(json.dumps({**result, "no_parsed_deadline": len(result["no_parsed_deadline"])}, indent=1))
+    elif args.step == "pairs":  # reproduces the saved draw; never overwrites it
+        drawn = draw_pairs(json.loads((OUT / "round12-pool.json").read_text()))
+        if PAIRS.exists():
+            same = json.loads(PAIRS.read_text())["pairs"] == drawn["pairs"]
+            raise SystemExit(f"{PAIRS.name} exists; a fresh draw {'matches' if same else 'DIFFERS FROM'} it")
+        PAIRS.write_text(json.dumps(drawn, indent=1))
     elif args.step == "threshold":
         result = threshold()
         path = OUT / "round12-threshold.json"
