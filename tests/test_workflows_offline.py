@@ -35,6 +35,8 @@ REQUIRED = {
     "WIKI_RESEARCH": "vars",
     "WIKI_HELPER_MODEL": "vars",
     "CREDIT_FLOOR_USD": "vars",
+    "NUMERIC_PERCENTILES": "vars",
+    "NUMERIC_TAIL_FLOOR": "vars",
 }
 
 # MiniBench may use its own research settings, falling back to the shared ones.

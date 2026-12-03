@@ -88,6 +88,8 @@ silence_noisy_dependencies()
 
 from forecasting_tools import (  # noqa: E402
     ConditionalQuestion,
+    DiscreteQuestion,
+    NumericQuestion,
     GeneralLlm,
     MetaculusClient,
     MetaculusQuestion,
@@ -535,6 +537,38 @@ def prompt_version() -> str:
     return value
 
 
+def prompt_arm() -> str:
+    """PROMPT_ARM: a round-9 backtest arm (prompts_r9.py); template (default) changes nothing."""
+    from prompts_r9 import ARMS
+
+    value = (_env("PROMPT_ARM") or "template").strip().lower()
+    if value not in ARMS:
+        raise ValueError(f"PROMPT_ARM must be one of {', '.join(ARMS)}, not {value!r}")
+    return value
+
+
+def numeric_percentiles() -> int:
+    """NUMERIC_PERCENTILES: 6 (default, the template) or 11 (1, 5, 10, ..., 95, 99; prompts_r9's num11 edit),
+    for continuous numeric questions."""
+    value = (_env("NUMERIC_PERCENTILES") or "6").strip()
+    if value not in ("6", "11"):
+        raise ValueError(f"NUMERIC_PERCENTILES must be 6 or 11, not {value!r}")
+    return int(value)
+
+
+def numeric_tail_floor() -> float:
+    """NUMERIC_TAIL_FLOOR: after pooling, at least this probability beyond each open bound of a continuous
+    numeric question (numeric_tails.py); 0 (default) is off."""
+    raw = (_env("NUMERIC_TAIL_FLOOR") or "0").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"NUMERIC_TAIL_FLOOR must be a number from 0 to 0.2, not {raw!r}") from None
+    if not 0 <= value <= 0.2:
+        raise ValueError(f"NUMERIC_TAIL_FLOOR must be from 0 to 0.2, not {value}")
+    return value
+
+
 def prompt_evidence() -> bool:
     """PROMPT_EVIDENCE: on adds the round-4 evidence-and-window step to binary prompts; off (default)."""
     value = (_env("PROMPT_EVIDENCE") or "off").strip().lower()
@@ -629,6 +663,9 @@ class CkaiBot(FallTemplateBot2026):
         self._wiki: LiveWiki | None = None
         self._wiki_parts: dict[str, str] = {}
         self._prompt_version = prompt_version()
+        self._prompt_arm = prompt_arm()
+        self._numeric_percentiles = numeric_percentiles()
+        self._numeric_tail_floor = numeric_tail_floor()
         self._prompt_evidence = prompt_evidence()
         self._reverse_binary = False  # backtest only (round 4, X1): ask for P(No) instead
         # Per run: questions researched, and those whose research raised (AskNews
@@ -774,7 +811,35 @@ class CkaiBot(FallTemplateBot2026):
             prompt = add_evidence_step(prompt)
         if self._reverse_binary:
             prompt = reverse_wrap(prompt)
+        prompt = self._apply_arm("binary", prompt, question)
+        if self._prompt_arm == "bin-premortem":  # round 9: a second call argues against the first answer
+            import prompts_r9
+
+            first = await self.get_llm("default", "llm").invoke(prompt)
+            result = await super()._binary_prompt_to_forecast(question, prompts_r9.premortem_prompt(prompt, first))
+            result.reasoning = f"{result.reasoning}\n\n{prompts_r9.FIRST_ANSWER_MARK}\n{first}"  # kept for analysis
+            return result
         return await super()._binary_prompt_to_forecast(question, prompt)
+
+    async def _aggregate_predictions(self, predictions, question):  # type: ignore[override]
+        """The library's pooling, then NUMERIC_TAIL_FLOOR on continuous numeric questions."""
+        aggregate = await super()._aggregate_predictions(predictions, question)
+        if self._numeric_tail_floor > 0:
+            import numeric_tails
+
+            floored = numeric_tails.floor_prediction(aggregate, question, self._numeric_tail_floor)
+            if floored is not aggregate:
+                logger.info(f"Tail floor {self._numeric_tail_floor} applied for {question.page_url}.")
+            aggregate = floored
+        return aggregate
+
+    def _apply_arm(self, kind: str, prompt: str, question) -> str:
+        """Round-9 backtest arms (prompts_r9.py). The default, template, returns the prompt unchanged."""
+        if self._prompt_arm == "template":
+            return prompt
+        import prompts_r9
+
+        return prompts_r9.apply(self._prompt_arm, kind, prompt, question)
 
     # ---- Guards G1 and G2 (numeric_guards.py; benchmarks/PLAN-numeric-guards.md) ----
     # Both overrides repeat the template's (main.py) forecaster call and parsing
@@ -795,6 +860,7 @@ class CkaiBot(FallTemplateBot2026):
             {self._create_resolved_question_parsing_message()}
             """
         )
+        prompt = self._apply_arm("multiple_choice", prompt, question)
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
 
@@ -868,6 +934,11 @@ class CkaiBot(FallTemplateBot2026):
         import main
         from forecasting_tools import NumericDistribution, Percentile
 
+        prompt = self._apply_arm("numeric", prompt, question)
+        if self._numeric_percentiles == 11 and not isinstance(question, DiscreteQuestion) and self._prompt_arm != "num11":
+            import prompts_r9
+
+            prompt = prompts_r9.apply("num11", "numeric", prompt, question)
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = self._numeric_parsing_instructions(question)

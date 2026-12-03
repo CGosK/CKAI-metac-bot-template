@@ -57,3 +57,5 @@ jobs:
           # Season operations: tournament id override and the credit floor
           METACULUS_CUP_ID: ${{ vars.METACULUS_CUP_ID }}
           CREDIT_FLOOR_USD: ${{ vars.CREDIT_FLOOR_USD }}
+          NUMERIC_PERCENTILES: ${{ vars.NUMERIC_PERCENTILES }}
+          NUMERIC_TAIL_FLOOR: ${{ vars.NUMERIC_TAIL_FLOOR }}
