@@ -10,6 +10,11 @@
       "label": "token or cost counts",
       "match": "modelUsage",
       "reason": "Field name in code that reads local call logs to check which model answered; no counts are committed. Removed from the file in a later commit, allowed for the earlier commits in history."
+    },
+    {
+      "path": "tests/test_model_check_offline.py",
+      "label": "token or cost counts",
+      "reason": "Synthetic test fixture: an empty usage dict and the usage field name in a docstring; no real counts."
     }
   ]
 }
