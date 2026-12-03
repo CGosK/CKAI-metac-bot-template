@@ -348,10 +348,11 @@ def check_claude_cli_config(run_mode: str, publish: bool) -> None:
         raise ClaudeCliRefused(
             "claude-cli models are for dry runs only. Add --dry-run, or use API-key models to publish."
         )
-    if run_mode not in ("test_questions", "closed_questions"):
+    if run_mode not in ("test_questions", "closed_questions", "benchmark_questions"):
         raise ClaudeCliRefused(
-            "claude-cli models run only on the bot-testing area (--mode test_questions) or on closed "
-            "questions (--mode closed_questions). Running on open tournament questions and then "
+            "claude-cli models run only on the bot-testing area (--mode test_questions), on closed "
+            "questions (--mode closed_questions) or on the pinned bot-benchmarking questions "
+            "(--mode benchmark_questions). Running on open tournament questions and then "
             "changing the bot breaks the tournament rules."
         )
     forecasters = parse_model_list(_env("FORECASTER_MODELS"))
@@ -491,6 +492,111 @@ def write_drill_results(path: Path, questions: Sequence[MetaculusQuestion], repo
                 minutes=report.minutes_taken,
                 prediction=str(report.prediction)[:1000],
             )
+        rows.append(row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+# Bot-benchmarking dry run (benchmarks/PLAN-benchmark-32979.md v2; Chris, Dec 3: option A). Dry runs only, on
+# a pinned list of open questions in Metaculus's bot-benchmarking question list whose posts are in no tournament
+# and no competition series. The list's hash is pinned here, so widening it needs a code change. The bot account
+# has "forecaster" permission on this project, so a published forecast would count: only the dry-run checks
+# (main, _run and forecast_questions) prevent it.
+BENCHMARK_PROJECT = 32979
+BENCHMARK_SERIES = "bot-benchmarking-question-list"
+BENCHMARK_IDS = Path(__file__).resolve().parent / "backtest" / "data" / "benchmark-32979" / "ids-v2.json"
+BENCHMARK_IDS_SHA256 = "0ba9b868f01f39cd654590872e5f56358a48f27ecf2805ca9277276c56444a80"
+BENCHMARK_EXCLUDED_WORDS = ("minibench", "futureeval", "aib", "cup")
+
+
+class BenchmarkRefused(RuntimeError):
+    """The bot-benchmarking dry run was asked to do something it must not."""
+
+
+def load_benchmark_ids(path: Path | None = None, sha256: str | None = None) -> frozenset[int]:
+    """The pinned question ids. Refuses a missing file or one whose hash differs from the pinned one."""
+    import hashlib
+
+    path = path or BENCHMARK_IDS
+    want = sha256 or BENCHMARK_IDS_SHA256
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise BenchmarkRefused(f"The benchmark id list {path} can't be read ({exc.__class__.__name__})") from None
+    if hashlib.sha256(data).hexdigest() != want:
+        raise BenchmarkRefused(f"The benchmark id list {path} doesn't match its pinned SHA-256")
+    return frozenset(int(x["question_id"]) for x in json.loads(data)["questions"])
+
+
+def benchmark_problem(question: MetaculusQuestion, ids: frozenset[int]) -> str | None:
+    """Why the benchmark dry run must not forecast this question, or None if it may."""
+    if isinstance(question, ConditionalQuestion):
+        return "conditional questions aren't run"
+    if question.id_of_question not in ids:
+        return "it is not in the pinned benchmark list"
+    if question.state != QuestionState.OPEN:
+        state = question.state.value if question.state else "unknown"
+        return f"state is {state}, not open"
+    slugs = [s.lower() for s in question.tournament_slugs]
+    # The library gives a post's tournament slugs, or its question series when it has no tournament.
+    if BENCHMARK_SERIES not in slugs:
+        return "its post is in a tournament or not in the bot-benchmarking question list"
+    if any(w in s for s in slugs for w in BENCHMARK_EXCLUDED_WORDS):
+        return "its post is in a competition series"
+    return None
+
+
+def fetch_benchmark_questions(client: MetaculusClient, ids: frozenset[int]) -> list[MetaculusQuestion]:
+    api_filter = ApiFilter(
+        allowed_tournaments=[BENCHMARK_PROJECT],
+        allowed_statuses=["open"],
+        group_question_mode="unpack_subquestions",
+    )
+    questions = asyncio.run(
+        client.get_questions_matching_filter(
+            api_filter, num_questions=10_000, error_if_question_target_missed=False
+        )
+    )
+    kept = [q for q in questions if benchmark_problem(q, ids) is None]
+    missing = sorted(ids - {q.id_of_question for q in kept})
+    if missing:
+        logger.warning(f"Benchmark dry run: {len(missing)} pinned questions aren't open and eligible any more: {missing}")
+    return sorted(kept, key=lambda q: q.id_of_question or 0)
+
+
+def forecast_fields(prediction) -> dict:
+    """The full forecast for the results file: binary p, multiple-choice probabilities, or the declared
+    percentiles and the 201-point CDF of a numeric, discrete or date forecast."""
+    from forecasting_tools.data_models.multiple_choice_report import PredictedOptionList
+    from forecasting_tools.data_models.numeric_report import NumericDistribution
+
+    if isinstance(prediction, bool):
+        return {"raw": str(prediction)}
+    if isinstance(prediction, (int, float)):
+        return {"p": float(prediction)}
+    if isinstance(prediction, PredictedOptionList):
+        return {"probs": {o.option_name: float(o.probability) for o in prediction.predicted_options}}
+    if isinstance(prediction, NumericDistribution):
+        return {
+            "percentiles": [[float(p.percentile), float(p.value)] for p in prediction.declared_percentiles],
+            "cdf": [float(p.percentile) for p in prediction.get_cdf()],
+        }
+    return {"raw": str(prediction)}
+
+
+def write_benchmark_results(path: Path, questions: Sequence[MetaculusQuestion], reports: Sequence) -> None:
+    """One JSON line per question, with the full forecast (no truncation)."""
+    rows = []
+    for q, report in zip(questions, reports, strict=True):
+        row: dict = {"url": q.page_url, "question_id": q.id_of_question, "type": type(q).__name__}
+        if isinstance(report, BaseException):
+            row.update(lost=True, error=f"{type(report).__name__}: {str(report)[:4000]}")
+        else:
+            row.update(lost=False, errors=[str(e)[:2000] for e in report.errors], minutes=report.minutes_taken)
+            try:
+                row["forecast"] = forecast_fields(report.prediction)
+            except Exception as exc:  # one bad distribution must not lose the other rows
+                row["forecast_error"] = f"{type(exc).__name__}: {str(exc)[:2000]}"
         rows.append(row)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -716,12 +822,27 @@ class CkaiBot(FallTemplateBot2026):
 
     # Set by the closed-question drill: its tournaments. None for every other run.
     closed_drill_slugs: frozenset[str] | None = None
+    # Set by the bot-benchmarking dry run: the pinned question ids. None for every other run.
+    benchmark_ids: frozenset[int] | None = None
 
     async def forecast_questions(self, questions: Sequence[MetaculusQuestion], *args, **kwargs):  # type: ignore[override]
         if self._claude_cli:
             # Checked again here: publishing could have been switched on after the bot was built.
             self._check_claude_cli_bot()
-        if self.closed_drill_slugs is not None:
+        if self.benchmark_ids is not None:
+            if self.publish_reports_to_metaculus:
+                raise BenchmarkRefused("The benchmark run is a dry run; publishing is on.")
+            refused = [
+                f"{q.page_url} ({problem})"
+                for q in questions
+                if (problem := benchmark_problem(q, self.benchmark_ids))
+            ]
+            if refused:
+                raise BenchmarkRefused(
+                    "The benchmark run forecasts only the pinned open questions. Not allowed: "
+                    + "; ".join(refused[:5])
+                )
+        elif self.closed_drill_slugs is not None:
             check_drill_slugs(sorted(self.closed_drill_slugs))
             if self.publish_reports_to_metaculus:
                 raise DrillRefused("The closed-question drill is a dry run; publishing is on.")
@@ -1235,7 +1356,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the CKAI forecasting bot")
     parser.add_argument(
         "--mode",
-        choices=["tournament", "futureeval", "minibench", "metaculus_cup", "test_questions", "closed_questions"],
+        choices=[
+            "tournament", "futureeval", "minibench", "metaculus_cup", "test_questions", "closed_questions",
+            "benchmark_questions",
+        ],
         default="tournament",
         help="tournament = FutureEval then MiniBench (the template's mode); futureeval or minibench = one of them",
     )
@@ -1262,11 +1386,15 @@ def main() -> None:
     )
     parser.add_argument("--seed", type=int, default=0, help="closed_questions mode: sampling seed")
     parser.add_argument(
-        "--results", type=Path, default=None, help="closed_questions mode: write one JSON line per question here"
+        "--results",
+        type=Path,
+        default=None,
+        help="closed_questions and benchmark_questions modes: write one JSON line per question here",
     )
     args = parser.parse_args()
     run_mode: Literal[
-        "tournament", "futureeval", "minibench", "metaculus_cup", "test_questions", "closed_questions"
+        "tournament", "futureeval", "minibench", "metaculus_cup", "test_questions", "closed_questions",
+        "benchmark_questions",
     ] = args.mode
     dry_run = args.dry_run or (_env("DRY_RUN") or "").lower() in TRUE_VALUES
     publish = not dry_run
@@ -1286,6 +1414,29 @@ def main() -> None:
         if args.results is not None and args.results.exists():
             parser.error(f"--results {args.results} exists; runs are never overwritten")
         drill = DrillOptions(slugs, args.per_type, args.seed, args.results)
+    elif run_mode == "benchmark_questions":
+        if publish:
+            parser.error("--mode benchmark_questions is a dry run only: add --dry-run")
+        if not uses_claude_cli():
+            parser.error("--mode benchmark_questions runs on claude-cli models only (no API spend); set FORECASTER_MODELS")
+        researcher = _env("RESEARCHER_MODEL")
+        if not (researcher == "no_research" or is_claude_cli(researcher)):
+            parser.error("--mode benchmark_questions needs RESEARCHER_MODEL=no_research or a claude-cli model (no AskNews spend)")
+        bench_token = _env("METACULUS_BENCHMARK_TOKEN")
+        if bench_token and bench_token == _env("METACULUS_TOKEN"):
+            # Both load from .env. The bot must read as the bot account (it sees the questions' text but no CP);
+            # the granted account's token is for CP snapshots only (backtest/benchmark_32979.py).
+            parser.error("METACULUS_TOKEN is the benchmark account's token; the bot reads with its own token only.")
+        if args.tournaments or args.per_type is not None:
+            parser.error("--tournaments and --per-type need --mode closed_questions")
+        if args.results is None:
+            parser.error("--mode benchmark_questions needs --results")
+        if args.results.exists():
+            parser.error(f"--results {args.results} exists; runs are never overwritten")
+        try:
+            load_benchmark_ids()
+        except BenchmarkRefused as exc:
+            parser.error(str(exc))
     elif args.tournaments or args.per_type is not None or args.results is not None:
         parser.error("--tournaments, --per-type and --results need --mode closed_questions")
     try:
@@ -1345,7 +1496,7 @@ def main() -> None:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, _interrupt)
     try:
-        reports = _run(bot, client, run_mode, args.max_questions, drill, tournaments)
+        reports = _run(bot, client, run_mode, args.max_questions, drill, tournaments, args.results)
     except KeyboardInterrupt:
         kill_running_calls()
         raise
@@ -1398,7 +1549,25 @@ def _run(
     max_questions: int | None,
     drill: DrillOptions | None = None,
     tournaments: dict[str, int | str] | None = None,
+    results: Path | None = None,
 ) -> list:
+    if run_mode == "benchmark_questions":
+        if bot.publish_reports_to_metaculus:
+            raise BenchmarkRefused("--mode benchmark_questions is a dry run only")
+        ids = load_benchmark_ids()
+        bot.skip_previously_forecasted_questions = False
+        bot.benchmark_ids = ids
+        picked = fetch_benchmark_questions(client, ids)
+        logger.info(
+            "Benchmark dry run: forecasting %d of %d pinned questions: %s",
+            len(picked),
+            len(ids),
+            [(type(q).__name__, q.page_url) for q in picked],
+        )
+        reports = asyncio.run(bot.forecast_questions(picked, return_exceptions=True))
+        if results is not None:
+            write_benchmark_results(results, picked, reports)
+        return reports
     if run_mode == "closed_questions":
         if drill is None:
             raise DrillRefused("--mode closed_questions needs its options")
