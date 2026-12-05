@@ -37,6 +37,7 @@ REQUIRED = {
     "CREDIT_FLOOR_USD": "vars",
     "NUMERIC_PERCENTILES": "vars",
     "NUMERIC_TAIL_FLOOR": "vars",
+    "BINARY_POOL": "vars",
 }
 
 # MiniBench may use its own research settings, falling back to the shared ones.

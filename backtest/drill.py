@@ -41,6 +41,7 @@ SETTINGS = (
     "PROMPT_EVIDENCE",
     "REASONING_EFFORT",
     "FORECASTER_MAX_TOKENS",
+    "BINARY_POOL",
 )
 URL = r"https://www\.metaculus\.com/questions/\d+/?"
 G2_FAILED = "Guard G2: units mismatch suspected"  # in a prediction's error after the re-parse failed
