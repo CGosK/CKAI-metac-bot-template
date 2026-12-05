@@ -47,7 +47,7 @@ def env(monkeypatch):
     monkeypatch.setenv("PARSER_MODEL", "openrouter/test/parser")
     for var in ("REASONING_EFFORT", "PREDICTIONS_PER_QUESTION", "WIKI_RESEARCH", "WIKI_HELPER_MODEL",
                 "FORECASTER_MAX_TOKENS", "CI", "GITHUB_ACTIONS", "PROMPT_VERSION", "PROMPT_ARM",
-                "NUMERIC_PERCENTILES", "NUMERIC_TAIL_FLOOR"):
+                "NUMERIC_PERCENTILES", "NUMERIC_TAIL_FLOOR", "BINARY_POOL"):
         monkeypatch.delenv(var, raising=False)
     yield
 

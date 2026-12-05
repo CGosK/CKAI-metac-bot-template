@@ -18,6 +18,9 @@ What it adds to the template:
   FORECASTER_MAX_TOKENS caps their output (thinking plus answer); it defaults
   to 32000 at low, medium and high effort.
   Anything left unset falls back to the template's defaults.
+- Binary pooling from BINARY_POOL: median (default, the library's) or logodds
+  (pooling.py, the mean of the draws' log-odds). Backtest-only until a screen
+  (backtest/explore_pooling.py) and a confirmation run support it.
 - Research errors don't cost the forecast: if the researcher (AskNews) raises,
   the bot logs a warning and forecasts with no research instead of dropping
   the question.
@@ -87,6 +90,7 @@ from bot_helpers import (
 silence_noisy_dependencies()
 
 from forecasting_tools import (  # noqa: E402
+    BinaryQuestion,
     ConditionalQuestion,
     DiscreteQuestion,
     NumericQuestion,
@@ -110,6 +114,7 @@ from claude_cli_llm import (  # noqa: E402
     refuse_in_ci,
 )
 import numeric_guards  # noqa: E402
+import pooling  # noqa: E402
 import wiki_research  # noqa: E402
 from main import FallTemplateBot2026  # noqa: E402
 
@@ -478,8 +483,25 @@ def sample_per_type(questions: Sequence[MetaculusQuestion], per_type: int | None
     return picked
 
 
-def write_drill_results(path: Path, questions: Sequence[MetaculusQuestion], reports: Sequence) -> None:
-    """One JSON line per question: lost or not, the errors, minutes taken."""
+def draw_rows(draws: dict[str, list[tuple[str, object]]] | None, question: MetaculusQuestion) -> list[dict]:
+    """A question's individual forecasts for a results file: model and full forecast, one per draw."""
+    rows = []
+    for model, value in (draws or {}).get(str(question.page_url), []):
+        try:
+            rows.append({"model": model, **forecast_fields(value)})
+        except Exception as exc:  # one bad draw must not lose the row
+            rows.append({"model": model, "forecast_error": f"{type(exc).__name__}: {str(exc)[:500]}"})
+    return rows
+
+
+def write_drill_results(
+    path: Path,
+    questions: Sequence[MetaculusQuestion],
+    reports: Sequence,
+    draws: dict[str, list[tuple[str, object]]] | None = None,
+) -> None:
+    """One JSON line per question: lost or not, the errors, minutes taken, the pooled forecast and, with draws,
+    each draw's model and full forecast."""
     rows = []
     for q, report in zip(questions, reports, strict=True):
         row: dict = {"url": q.page_url, "question_id": q.id_of_question, "type": type(q).__name__}
@@ -492,6 +514,12 @@ def write_drill_results(path: Path, questions: Sequence[MetaculusQuestion], repo
                 minutes=report.minutes_taken,
                 prediction=str(report.prediction)[:1000],
             )
+            if draws is not None:
+                try:
+                    row["forecast"] = forecast_fields(report.prediction)
+                except Exception as exc:
+                    row["forecast_error"] = f"{type(exc).__name__}: {str(exc)[:2000]}"
+                row["draws"] = draw_rows(draws, q)
         rows.append(row)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -584,8 +612,14 @@ def forecast_fields(prediction) -> dict:
     return {"raw": str(prediction)}
 
 
-def write_benchmark_results(path: Path, questions: Sequence[MetaculusQuestion], reports: Sequence) -> None:
-    """One JSON line per question, with the full forecast (no truncation)."""
+def write_benchmark_results(
+    path: Path,
+    questions: Sequence[MetaculusQuestion],
+    reports: Sequence,
+    draws: dict[str, list[tuple[str, object]]] | None = None,
+) -> None:
+    """One JSON line per question, with the full forecast (no truncation) and, with draws, each draw's model
+    and full forecast."""
     rows = []
     for q, report in zip(questions, reports, strict=True):
         row: dict = {"url": q.page_url, "question_id": q.id_of_question, "type": type(q).__name__}
@@ -597,6 +631,8 @@ def write_benchmark_results(path: Path, questions: Sequence[MetaculusQuestion], 
                 row["forecast"] = forecast_fields(report.prediction)
             except Exception as exc:  # one bad distribution must not lose the other rows
                 row["forecast_error"] = f"{type(exc).__name__}: {str(exc)[:2000]}"
+            if draws is not None:
+                row["draws"] = draw_rows(draws, q)
         rows.append(row)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -672,6 +708,15 @@ def numeric_tail_floor() -> float:
         raise ValueError(f"NUMERIC_TAIL_FLOOR must be a number from 0 to 0.2, not {raw!r}") from None
     if not 0 <= value <= 0.2:
         raise ValueError(f"NUMERIC_TAIL_FLOOR must be from 0 to 0.2, not {value}")
+    return value
+
+
+def binary_pool() -> str:
+    """BINARY_POOL: median (default, the library's pooling) or logodds (pooling.py: the mean of the clipped
+    forecasts' log-odds), for binary questions."""
+    value = (_env("BINARY_POOL") or "median").strip().lower()
+    if value not in pooling.BINARY_POOLS:
+        raise ValueError(f"BINARY_POOL must be one of {', '.join(pooling.BINARY_POOLS)}, not {value!r}")
     return value
 
 
@@ -773,6 +818,10 @@ class CkaiBot(FallTemplateBot2026):
         self._numeric_percentiles = numeric_percentiles()
         self._numeric_tail_floor = numeric_tail_floor()
         self._prompt_evidence = prompt_evidence()
+        self._binary_pool = binary_pool()
+        # Every successful draw per question, in the order it finished: (model, prediction). Written to the
+        # drill and benchmark results files, so pooling can be rescored offline without new model calls.
+        self.draws: dict[str, list[tuple[str, object]]] = {}
         self._reverse_binary = False  # backtest only (round 4, X1): ask for P(No) instead
         # Per run: questions researched, and those whose research raised (AskNews
         # out of quota, for example); main() alarms on the second.
@@ -943,7 +992,12 @@ class CkaiBot(FallTemplateBot2026):
         return await super()._binary_prompt_to_forecast(question, prompt)
 
     async def _aggregate_predictions(self, predictions, question):  # type: ignore[override]
-        """The library's pooling, then NUMERIC_TAIL_FLOOR on continuous numeric questions."""
+        """The library's pooling (BINARY_POOL for binary questions), then NUMERIC_TAIL_FLOOR on continuous
+        numeric questions."""
+        if self._binary_pool != "median" and isinstance(question, BinaryQuestion):
+            aggregate = pooling.pool_binary(predictions, self._binary_pool)
+            logger.info(f"Binary pool {self._binary_pool} for {question.page_url}: {aggregate:.4f} from {predictions}")
+            return aggregate
         aggregate = await super()._aggregate_predictions(predictions, question)
         if self._numeric_tail_floor > 0:
             import numeric_tails
@@ -1111,14 +1165,22 @@ class CkaiBot(FallTemplateBot2026):
     ) -> ReasonedPrediction[PredictionTypes]:
         forecaster = self._pick_forecaster()
         if forecaster is None:
-            return await super()._make_prediction(question, research)
+            prediction = await super()._make_prediction(question, research)
+            self._record_draw(question, "default", prediction)
+            return prediction
         token = _current_forecaster.set(forecaster)
         try:
             prediction = await super()._make_prediction(question, research)
         finally:
             _current_forecaster.reset(token)
+        self._record_draw(question, forecaster.model, prediction)
         prediction.reasoning = f"(Model: {forecaster.model})\n\n{prediction.reasoning}"
         return prediction
+
+    def _record_draw(self, question: MetaculusQuestion, model: str, prediction) -> None:
+        # Conditional questions forecast their sub-questions through this method; those are recorded too,
+        # under the sub-question's URL (the parent's in practice), and the results files skip conditionals.
+        self.draws.setdefault(str(question.page_url), []).append((model, prediction.prediction_value))
 
 
 TOURNAMENT_URLS = {
@@ -1329,6 +1391,12 @@ def annotate_all(level: str, messages: Sequence[str]) -> None:
 def build_bot(publish: bool, forecaster_models: list[str]) -> CkaiBot:
     if _env("PREDICTIONS_PER_QUESTION"):
         predictions = int(_env("PREDICTIONS_PER_QUESTION"))  # type: ignore[arg-type]
+        if forecaster_models and predictions % len(forecaster_models):
+            logger.warning(
+                f"PREDICTIONS_PER_QUESTION={predictions} isn't a multiple of the {len(forecaster_models)} "
+                "FORECASTER_MODELS: each question's models get unequal shares, and which model gets more "
+                "depends on run order."
+            )
     elif forecaster_models:
         # At least 5 predictions, spread evenly across the ensemble.
         n = len(forecaster_models)
@@ -1566,7 +1634,7 @@ def _run(
         )
         reports = asyncio.run(bot.forecast_questions(picked, return_exceptions=True))
         if results is not None:
-            write_benchmark_results(results, picked, reports)
+            write_benchmark_results(results, picked, reports, bot.draws)
         return reports
     if run_mode == "closed_questions":
         if drill is None:
@@ -1583,7 +1651,7 @@ def _run(
         )
         reports = asyncio.run(bot.forecast_questions(picked, return_exceptions=True))
         if drill.results is not None:
-            write_drill_results(drill.results, picked, reports)
+            write_drill_results(drill.results, picked, reports, bot.draws)
         return reports
     if run_mode in TOURNAMENT_MODES:
         ids = tournaments if tournaments is not None else {k: tournament_id(k) for k in TOURNAMENT_MODES[run_mode]}

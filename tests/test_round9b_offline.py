@@ -27,7 +27,7 @@ COMMON = dict(background_info="B.", resolution_criteria="C.", fine_print="", pag
 def env(monkeypatch):
     for var in ("CI", "GITHUB_ACTIONS", "WIKI_RESEARCH", "WIKI_HELPER_MODEL", "PROMPT_ARM", "PROMPT_VERSION",
                 "PROMPT_EVIDENCE", "REASONING_EFFORT", "PREDICTIONS_PER_QUESTION", "FORECASTER_MAX_TOKENS",
-                "NUMERIC_PERCENTILES", "NUMERIC_TAIL_FLOOR"):
+                "NUMERIC_PERCENTILES", "NUMERIC_TAIL_FLOOR", "BINARY_POOL"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test-not-a-real-key")
     monkeypatch.setenv("FORECASTER_MODELS", "openrouter/test/model-a")

@@ -59,3 +59,4 @@ jobs:
           CREDIT_FLOOR_USD: ${{ vars.CREDIT_FLOOR_USD }}
           NUMERIC_PERCENTILES: ${{ vars.NUMERIC_PERCENTILES }}
           NUMERIC_TAIL_FLOOR: ${{ vars.NUMERIC_TAIL_FLOOR }}
+          BINARY_POOL: ${{ vars.BINARY_POOL }}
