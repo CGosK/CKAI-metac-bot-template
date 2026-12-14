@@ -462,12 +462,13 @@ def mc_reparse_instructions(options: Sequence[str]) -> str:
 #   the library's CDF at both bounds, what it would submit had the far tail been inside its window.
 # A final check refuses the fit if the CDF at either bound moved by more than BOUND_TOLERANCE from
 # that target. It does nothing when the library accepts the distribution, and refuses (returns it
-# unchanged) when a numeric value is more than FAR_REFUSE ranges past a bound (in the question's own
-# scale, log on log-scaled questions): that looks like a units or parse slip, and a fitted slip would
+# unchanged) when a numeric value is more than FAR_REFUSE ranges past a bound (on log-scaled questions,
+# more than LOG_FACTOR_REFUSE times the bound, measured from the zero point): that looks like a units or parse slip, and a fitted slip would
 # be a confident wrong forecast. The caller also checks that the parsed values match the forecaster's
 # written lines before using a fit (parsed_matches_written).
 
-FAR_REFUSE = 10.0  # ranges past a bound beyond which a numeric forecast is refused, not fitted
+FAR_REFUSE = 10.0  # ranges past a bound beyond which a linear numeric forecast is refused, not fitted
+LOG_FACTOR_REFUSE = 100.0  # on log-scaled questions: a value more than 100x past a bound (from the zero point)
 _MIN_INRANGE = 1e-3  # declared in-range mass when no declared point is in range
 _STEP = 1e-4  # smallest gap kept between declared percentiles (the library needs 5e-5)
 BOUND_TOLERANCE = 0.01  # the most the CDF at a bound may move from its target
@@ -545,12 +546,16 @@ def fit_to_bounds(percentiles: Sequence[Percentile], question) -> Fit:
         return Fit(list(percentiles), False, "not fitted: the range is empty")
     loose = _loose(points, question)
     if not isinstance(question, DateQuestion):  # dates can't slip units; the caller checks them as written
-        where = [loose._nominal_location_to_cdf_location(p.value) if (question.zero_point is None or
-                 p.value > question.zero_point) else 0.0 for p in points]
-        worst = max(max(-w, w - 1) for w in where)
-        if worst > FAR_REFUSE:
+        zp = question.zero_point
+        if zp is None:
+            worst = max(max(lo - p.value, p.value - hi) for p in points) / span
+            what = "the range"
+        else:  # log-scaled: a slip is a factor, so measure it as one (a 1000x slip stays a 1000x slip)
+            worst = max(max((p.value - zp) / (hi - zp), (lo - zp) / max(p.value - zp, 1e-300)) for p in points)
+            what = "the bound (as a factor)"
+        if worst > (FAR_REFUSE if zp is None else LOG_FACTOR_REFUSE):
             return Fit(list(percentiles), False,
-                       f"refused: a value is {worst:.0f}x the range past a bound (units or parse slip?)")
+                       f"refused: a value is {worst:.0f}x {what} past a bound (units or parse slip?)")
     below = [p for p in points if p.value < lo]
     inside = [p for p in points if lo <= p.value <= hi]
     above = [p for p in points if p.value > hi]
@@ -558,7 +563,8 @@ def fit_to_bounds(percentiles: Sequence[Percentile], question) -> Fit:
 
     # Targets: the CDF the fit must have at each bound.
     f_lo, f_hi = _cdf(loose, 0.0), _cdf(loose, 1.0)
-    minimum = not window and not inside and not (below and above)
+    minimum = (not window and not inside and not (below and above)
+               and (question.open_upper_bound if above else question.open_lower_bound))
     if minimum and above:  # every point far past the open upper bound
         f_lo = f_lo if (f_lo is not None and question.open_lower_bound) else 0.0
         f_hi = f_lo + _MIN_INRANGE

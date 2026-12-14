@@ -417,7 +417,22 @@ def test_parse_that_dropped_levels_does_not_match():
     assert not ng.parsed_matches_written(parsed, percentile_text(written), q)
 
 
-def test_g3_far_refusal_is_in_log_space_on_log_questions():
+def test_g3_far_refusal_on_log_questions_is_a_factor():
     q = numeric_q(upper_bound=100, lower_bound=10, zero_point=0, open_upper_bound=True, open_lower_bound=True)
-    fit = ng.fit_to_bounds(pct([20, 40, 60, 90, 300, 5000]), q)  # 54x linear, under 3x in log space
+    assert ng.fit_to_bounds(pct([20, 40, 60, 90, 300, 5000]), q).fitted  # 54 ranges linear, 50x the bound
+    for slip in (1e3, 1e6):  # a forecaster who wrote the wrong unit
+        fit = ng.fit_to_bounds(pct([v * slip for v in (20, 30, 40, 60, 80, 90)]), q)
+        assert not fit.fitted and fit.note.startswith("refused")
+
+
+@pytest.mark.parametrize(("open_lower", "open_upper", "values"), [
+    (True, False, [20, 30, 40, 60, 70, 80]),  # every point past the closed upper bound
+    (False, True, [-80, -70, -60, -40, -30, -20]),  # every point past the closed lower bound
+])
+def test_g3_all_past_a_closed_bound_clips_like_the_library(open_lower, open_upper, values):
+    q = numeric_q(upper_bound=10, lower_bound=0, open_lower_bound=open_lower, open_upper_bound=open_upper)
+    fit = ng.fit_to_bounds(pct(values), q)
     assert fit.fitted, fit.note
+    clipped = pct([min(max(v, 0), 10) for v in values])
+    assert NumericDistribution.from_question(fit.percentiles, q).get_cdf() == \
+        NumericDistribution.from_question(clipped, q).get_cdf()
