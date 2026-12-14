@@ -303,18 +303,24 @@ def test_g4_reasks_once_then_uses_the_new_dates(monkeypatch):
     monkeypatch.setattr(main, "structure_output", capture)
     result = asyncio.run(bot._date_prompt_to_forecast(q, "PROMPT"))
     assert len(seen) == 2 and "today is 2026-12-14" in seen[1][1] and seen[1][1].startswith("PROMPT")
+    assert "has not happened yet" in seen[1][1] and "keep those dates" in seen[1][1]
     assert min(p.value for p in result.prediction_value.declared_percentiles) == \
         datetime(2027, 1, 15, tzinfo=timezone.utc).timestamp()
 
 
-def test_g4_drops_the_draw_when_it_repeats(monkeypatch):
+def test_g4_keeps_the_second_answer(monkeypatch):
+    """Some questions can resolve to a past date: a forecaster who keeps early dates after the re-ask is
+    used as is (what happens today), not dropped."""
     freeze_today(monkeypatch, datetime(2026, 12, 14, tzinfo=timezone.utc))
     bot, q = make_bot(), date_q(lower=datetime(2026, 3, 22), upper=datetime(2027, 12, 31))
     early = ["2026-07-15", "2027-02-20", "2027-06-15", "2027-10-15", "2027-11-01", "2027-12-01"]
-    fake_reasoning(monkeypatch, date_text(early))
+    seen = []
+    fake_reasoning(monkeypatch, date_text(early), seen)
     monkeypatch.setattr(main, "structure_output", Capture([date_pcts(early)]))
-    with pytest.raises(ValueError, match="Guard G4"):
-        asyncio.run(bot._date_prompt_to_forecast(q, "PROMPT"))
+    result = asyncio.run(bot._date_prompt_to_forecast(q, "PROMPT"))
+    assert len(seen) == 2
+    assert min(p.value for p in result.prediction_value.declared_percentiles) == \
+        datetime(2026, 7, 15, tzinfo=timezone.utc).timestamp()
 
 
 def test_g4_allows_today_and_yesterday():
@@ -367,3 +373,51 @@ def test_group_subquestions_keep_separate_draws():
     bot._record_draw(a, "m", Pred(0.3))
     assert bot.draws[ckai_bot.draw_key(a)] == [("m", 0.1), ("m", 0.3)]
     assert bot.draws[ckai_bot.draw_key(b)] == [("m", 0.2)]
+
+
+# ---- Review findings (Dec 14) --------------------------------------------------------------
+
+
+def test_g3_straddle_keeps_the_library_cdf_at_both_bounds():
+    """Points far past both open bounds, none within +/-25%: the library's own CDF at each bound is kept
+    (the first version moved 74% of the mass below the range)."""
+    q = numeric_q(upper_bound=10, lower_bound=0, open_lower_bound=True, open_upper_bound=True)
+    p = [Percentile(percentile=a, value=b) for a, b in [(0.05, -30), (0.25, -3), (0.75, 13), (0.95, 40)]]
+    fit = ng.fit_to_bounds(p, q)
+    assert fit.fitted
+    for side in ("lower", "upper"):
+        assert ng.cdf_at_bound(fit.percentiles, q, side) == pytest.approx(ng.cdf_at_bound(p, q, side), abs=1e-3)
+
+
+@pytest.mark.parametrize("open_lower", [True, False])
+def test_g3_minimum_keeps_the_mass_past_the_other_bound(open_lower):
+    q = numeric_q(upper_bound=10, lower_bound=0, open_lower_bound=open_lower, open_upper_bound=True)
+    p = pct([20, 25, 30, 40, 60, 80])
+    fit = ng.fit_to_bounds(p, q)
+    assert fit.fitted
+    f_lo = ng.cdf_at_bound(p, q, "lower") if open_lower else 0.0
+    assert ng.cdf_at_bound(fit.percentiles, q, "lower") == pytest.approx(f_lo, abs=1e-3)
+    assert ng.cdf_at_bound(fit.percentiles, q, "upper") == pytest.approx(f_lo + 1e-3, abs=1e-3)
+
+
+def test_g3_minimum_mirror_keeps_the_mass_above():
+    q = numeric_q(upper_bound=10, lower_bound=0, open_lower_bound=True, open_upper_bound=True)
+    p = pct([-80, -60, -40, -30, -25, -20])
+    fit = ng.fit_to_bounds(p, q)
+    assert fit.fitted
+    f_hi = ng.cdf_at_bound(p, q, "upper")
+    assert f_hi < 0.96  # the library leaves about 5% above the range
+    assert ng.cdf_at_bound(fit.percentiles, q, "upper") == pytest.approx(f_hi, abs=1e-3)
+
+
+def test_parse_that_dropped_levels_does_not_match():
+    q = numeric_q(upper_bound=10, lower_bound=0)
+    written = [5, 8, 30, 40, 50, 60]
+    parsed = [Percentile(percentile=a, value=b) for a, b in zip(LEVELS[2:], written[2:])]
+    assert not ng.parsed_matches_written(parsed, percentile_text(written), q)
+
+
+def test_g3_far_refusal_is_in_log_space_on_log_questions():
+    q = numeric_q(upper_bound=100, lower_bound=10, zero_point=0, open_upper_bound=True, open_lower_bound=True)
+    fit = ng.fit_to_bounds(pct([20, 40, 60, 90, 300, 5000]), q)  # 54x linear, under 3x in log space
+    assert fit.fitted, fit.note

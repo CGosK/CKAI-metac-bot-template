@@ -505,7 +505,7 @@ def write_drill_results(
     path: Path,
     questions: Sequence[MetaculusQuestion],
     reports: Sequence,
-    draws: dict[str, list[tuple[str, object]]] | None = None,
+    draws: dict[tuple[str, int | None], list[tuple[str, object]]] | None = None,
 ) -> None:
     """One JSON line per question: lost or not, the errors, minutes taken, the pooled forecast and, with draws,
     each draw's model and full forecast."""
@@ -623,7 +623,7 @@ def write_benchmark_results(
     path: Path,
     questions: Sequence[MetaculusQuestion],
     reports: Sequence,
-    draws: dict[str, list[tuple[str, object]]] | None = None,
+    draws: dict[tuple[str, int | None], list[tuple[str, object]]] | None = None,
 ) -> None:
     """One JSON line per question, with the full forecast (no truncation) and, with draws, each draw's model
     and full forecast."""
@@ -1173,7 +1173,8 @@ class CkaiBot(FallTemplateBot2026):
         return fit.percentiles
 
     async def _date_prompt_to_forecast(self, question, prompt: str):
-        """main.py's date method, copied (main.py stays Metaculus's), with G4 and G3 added. The
+        """main.py's date method, copied (main.py stays Metaculus's), with G4 (one re-ask when a date is
+        before today; the second answer is kept) and G3 added. The
         forecaster call and parser instructions are pinned to the template by
         tests/test_numeric_guards_offline.py::test_pin_date_matches_template."""
         import main
@@ -1217,9 +1218,10 @@ class CkaiBot(FallTemplateBot2026):
             logger.warning(f"Guard G4: {early} for {question.page_url}; asking again once.")
             reasoning, percentile_list = await forecast(prompt + numeric_guards.date_reminder(today))
             early = numeric_guards.dates_before_today(percentile_list, today)
-            if early:
-                raise ValueError(f"Guard G4: {early} for {question.page_url}, after one re-ask; draw dropped.")
-            logger.warning(f"Guard G4: the re-ask for {question.page_url} gave dates from today on.")
+            if early:  # kept: some questions can resolve to a past date, and today the draw would be used as is
+                logger.warning(f"Guard G4: the re-ask for {question.page_url} kept dates before today: {early}.")
+            else:
+                logger.warning(f"Guard G4: the re-ask for {question.page_url} gave dates from today on.")
         percentile_list = self._guard_g3(percentile_list, reasoning, question)
         prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
