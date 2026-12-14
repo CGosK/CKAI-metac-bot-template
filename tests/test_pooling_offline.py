@@ -116,9 +116,9 @@ def test_logodds_changes_binary_questions_only(monkeypatch, tmp_path):
 def test_every_draw_is_recorded_with_its_model(monkeypatch, tmp_path):
     bot, questions, _ = _run_all(monkeypatch, tmp_path)
     for q in questions:
-        rows = bot.draws[str(q.page_url)]
+        rows = bot.draws[ckai_bot.draw_key(q)]
         assert sorted(m for m, _ in rows) == sorted(MODELS * 2)
-    binary = bot.draws[str(questions[0].page_url)]
+    binary = bot.draws[ckai_bot.draw_key(questions[0])]
     for model, value in binary:
         assert value == BINARY_BY_MODEL[model.rsplit("/", 1)[-1]]
 

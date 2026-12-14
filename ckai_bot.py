@@ -483,10 +483,17 @@ def sample_per_type(questions: Sequence[MetaculusQuestion], per_type: int | None
     return picked
 
 
-def draw_rows(draws: dict[str, list[tuple[str, object]]] | None, question: MetaculusQuestion) -> list[dict]:
+def draw_key(question: MetaculusQuestion) -> tuple[str, int | None]:
+    """The key draws are recorded under: the page URL and the question id, so the subquestions of a
+    group post (one URL) keep separate draws. The id can be None on a constructed question."""
+    return (str(question.page_url), question.id_of_question)
+
+
+def draw_rows(draws: dict[tuple[str, int | None], list[tuple[str, object]]] | None,
+              question: MetaculusQuestion) -> list[dict]:
     """A question's individual forecasts for a results file: model and full forecast, one per draw."""
     rows = []
-    for model, value in (draws or {}).get(str(question.page_url), []):
+    for model, value in (draws or {}).get(draw_key(question), []):
         try:
             rows.append({"model": model, **forecast_fields(value)})
         except Exception as exc:  # one bad draw must not lose the row
@@ -821,7 +828,7 @@ class CkaiBot(FallTemplateBot2026):
         self._binary_pool = binary_pool()
         # Every successful draw per question, in the order it finished: (model, prediction). Written to the
         # drill and benchmark results files, so pooling can be rescored offline without new model calls.
-        self.draws: dict[str, list[tuple[str, object]]] = {}
+        self.draws: dict[tuple[str, int | None], list[tuple[str, object]]] = {}
         self._reverse_binary = False  # backtest only (round 4, X1): ask for P(No) instead
         # Per run: questions researched, and those whose research raised (AskNews
         # out of quota, for example); main() alarms on the second.
@@ -1138,6 +1145,82 @@ class CkaiBot(FallTemplateBot2026):
             if problem:
                 raise ValueError(f"Guard G2: units mismatch suspected for {question.page_url}: {problem}")
             logger.warning(f"Guard G2: the re-parse for {question.page_url} fixed the units.")
+        percentile_list = self._guard_g3(percentile_list, reasoning, question)
+        prediction = NumericDistribution.from_question(percentile_list, question)
+        logger.info(
+            f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
+        )
+        return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
+
+    # ---- Guards G3 and G4 (numeric_guards.py; benchmarks/PLAN-dryrun-fixes.md, local) ----
+
+    def _guard_g3(self, percentile_list, reasoning: str, question):
+        """Fit a forecast the library would reject for reaching too far past the range, when the
+        parsed values match what the forecaster wrote. Otherwise the list is returned unchanged."""
+        fit = numeric_guards.fit_to_bounds(percentile_list, question)
+        if fit.note is None:
+            return percentile_list
+        if not fit.fitted:
+            logger.warning(f"Guard G3: {fit.note} for {question.page_url}.")
+            return percentile_list
+        if not numeric_guards.parsed_matches_written(percentile_list, reasoning, question):
+            logger.warning(
+                f"Guard G3: not fitted for {question.page_url}: the parsed values don't match the "
+                "forecaster's written percentiles."
+            )
+            return percentile_list
+        logger.warning(f"Guard G3: fitted to bounds for {question.page_url}: {fit.note}")
+        return fit.percentiles
+
+    async def _date_prompt_to_forecast(self, question, prompt: str):
+        """main.py's date method, copied (main.py stays Metaculus's), with G4 and G3 added. The
+        forecaster call and parser instructions are pinned to the template by
+        tests/test_numeric_guards_offline.py::test_pin_date_matches_template."""
+        import main
+        from forecasting_tools import DatePercentile, NumericDistribution, Percentile, clean_indents
+
+        parsing_instructions = clean_indents(
+            f"""
+            The text given to you is trying to give a forecast distribution for a date question.
+            - This text is trying to answer the question: "{question.question_text}".
+            {self._create_single_distribution_parsing_message(question)}
+            {self._create_resolved_question_parsing_message()}
+            - As an example, someone else guessed that the answer will be between {question.lower_bound} and {question.upper_bound}, so the numbers parsed from an answer like this would be verbatim "{question.lower_bound}" and "{question.upper_bound}".
+            - The output is given as dates/times please format it into a valid datetime parsable string. Assume midnight UTC if no hour is given.
+            - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
+            """
+        )
+
+        async def forecast(text_prompt: str):
+            reasoning = await self.get_llm("default", "llm").invoke(text_prompt)
+            logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+            date_percentile_list: list[DatePercentile] = await main.structure_output(
+                reasoning,
+                list[DatePercentile],
+                model=self.get_llm("parser", "llm"),
+                additional_instructions=parsing_instructions,
+                num_validation_samples=self._structure_output_validation_samples,
+            )
+            percentile_list = [
+                Percentile(
+                    percentile=percentile.percentile,
+                    value=percentile.value.timestamp(),
+                )
+                for percentile in date_percentile_list
+            ]
+            return reasoning, percentile_list
+
+        reasoning, percentile_list = await forecast(prompt)
+        today = main.datetime.now(timezone.utc).date()
+        early = numeric_guards.dates_before_today(percentile_list, today)
+        if early:
+            logger.warning(f"Guard G4: {early} for {question.page_url}; asking again once.")
+            reasoning, percentile_list = await forecast(prompt + numeric_guards.date_reminder(today))
+            early = numeric_guards.dates_before_today(percentile_list, today)
+            if early:
+                raise ValueError(f"Guard G4: {early} for {question.page_url}, after one re-ask; draw dropped.")
+            logger.warning(f"Guard G4: the re-ask for {question.page_url} gave dates from today on.")
+        percentile_list = self._guard_g3(percentile_list, reasoning, question)
         prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
@@ -1179,8 +1262,9 @@ class CkaiBot(FallTemplateBot2026):
 
     def _record_draw(self, question: MetaculusQuestion, model: str, prediction) -> None:
         # Conditional questions forecast their sub-questions through this method; those are recorded too,
-        # under the sub-question's URL (the parent's in practice), and the results files skip conditionals.
-        self.draws.setdefault(str(question.page_url), []).append((model, prediction.prediction_value))
+        # under the sub-question's key, and the results files skip conditionals. Keyed by URL and question
+        # id (draw_key): a group post's subquestions share one URL.
+        self.draws.setdefault(draw_key(question), []).append((model, prediction.prediction_value))
 
 
 TOURNAMENT_URLS = {

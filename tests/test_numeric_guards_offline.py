@@ -68,7 +68,7 @@ def percentile_text(values, suffix=""):
     return "My reasoning.\n" + "\n".join(f"Percentile {int(p * 100)}: {v}{suffix}" for p, v in zip(LEVELS, values))
 
 
-# ---- G3: the library's numeric handling (regression) -------------------------------
+# ---- The library's numeric handling (regression) ------------------------------------
 
 
 @pytest.mark.parametrize(
