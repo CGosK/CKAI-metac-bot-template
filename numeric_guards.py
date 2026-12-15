@@ -441,3 +441,263 @@ def mc_reparse_instructions(options: Sequence[str]) -> str:
         f"- List every option exactly once, using exactly these names: {list(options)}.\n"
         "- Give each probability as a decimal between 0 and 1; together they should sum to 1."
     )
+
+
+# ---- G3: forecasts reaching past the range -----------------------------------------
+# forecasting-tools rejects a distribution when any declared percentile lies more than 2x the
+# range past a bound, or when none lies within the range +/-25% (numeric_report.py,
+# _check_too_far_from_bounds), on open and closed bounds alike. The question is then lost. Metaculus
+# scores only the CDF on the range and the mass beyond each open bound, so where the far tail sits
+# doesn't change the submission. G3 moves the far tail inside the library's window and keeps the rest:
+# - open side: the points past the bound become one point at the bound carrying the library's own
+#   CDF value there, F(bound), and one at 1x the range past it carrying the outermost declared
+#   percentile. Inside the range the CDF is unchanged (F(bound) lies on the segment the library
+#   would have drawn), and so is the mass beyond the bound.
+# - closed side: the points past the bound are clipped to it, which is what the library does later
+#   (_add_explicit_upper_lower_bound_percentiles) for any value past a closed bound.
+# - every point past one open bound and none within the range +/-25% (27552): the library has only a
+#   line from the other bound, which the forecaster never declared, so the in-range mass is set near
+#   zero (_MIN_INRANGE) and the library's standardisation adds its own minimum (about 1%); the CDF at
+#   the other bound is kept. Otherwise (points in range, near it, or on both sides) G3 keeps exactly
+#   the library's CDF at both bounds, what it would submit had the far tail been inside its window.
+# A final check refuses the fit if the CDF at either bound moved by more than BOUND_TOLERANCE from
+# that target. It does nothing when the library accepts the distribution, and refuses (returns it
+# unchanged) when a numeric value is more than FAR_REFUSE ranges past a bound (on log-scaled questions,
+# more than LOG_FACTOR_REFUSE times the bound, measured from the zero point): that looks like a units or parse slip, and a fitted slip would
+# be a confident wrong forecast. The caller also checks that the parsed values match the forecaster's
+# written lines before using a fit (parsed_matches_written).
+
+FAR_REFUSE = 10.0  # ranges past a bound beyond which a linear numeric forecast is refused, not fitted
+LOG_FACTOR_REFUSE = 100.0  # on log-scaled questions: a value more than 100x past a bound (from the zero point)
+_MIN_INRANGE = 1e-3  # declared in-range mass when no declared point is in range
+_STEP = 1e-4  # smallest gap kept between declared percentiles (the library needs 5e-5)
+BOUND_TOLERANCE = 0.01  # the most the CDF at a bound may move from its target
+_TOO_FAR_ERRORS = ("far exceeding the bounds", "No declared percentiles are within")
+
+
+class Fit(NamedTuple):
+    percentiles: list[Percentile]
+    fitted: bool
+    note: str | None  # None when the library accepts the input as it is
+
+
+def _float_bounds(question) -> tuple[float, float]:
+    lo, hi = question.lower_bound, question.upper_bound
+    if hasattr(lo, "timestamp"):
+        return lo.timestamp(), hi.timestamp()
+    return float(lo), float(hi)
+
+
+def _library_error(percentiles: Sequence[Percentile], question) -> str | None:
+    from forecasting_tools import NumericDistribution
+
+    try:
+        NumericDistribution.from_question(list(percentiles), question)
+    except ValueError as error:  # pydantic's ValidationError is a ValueError
+        return str(error)
+    return None
+
+
+def _loose(percentiles: Sequence[Percentile], question):
+    """The library's distribution without the validation that rejected it, repeated values handled
+    as the library does, so its CDF can be read at the bounds."""
+    from forecasting_tools import NumericDistribution
+    from forecasting_tools.data_models.questions import DateQuestion
+
+    lo, hi = _float_bounds(question)
+    dist = NumericDistribution(
+        declared_percentiles=list(percentiles),
+        open_upper_bound=question.open_upper_bound,
+        open_lower_bound=question.open_lower_bound,
+        upper_bound=hi,
+        lower_bound=lo,
+        zero_point=question.zero_point,
+        cdf_size=question.cdf_size,
+        strict_validation=False,
+        standardize_cdf=False,
+        is_date=isinstance(question, DateQuestion),
+    )
+    dist.declared_percentiles = dist._check_and_update_repeating_values(list(percentiles))
+    return dist
+
+
+def cdf_at_bound(percentiles: Sequence[Percentile], question, side: str) -> float:
+    """The library's (unstandardised) CDF at the lower ("lower") or upper ("upper") bound."""
+    return float(_loose(percentiles, question)._get_cdf_at(0.0 if side == "lower" else 1.0))
+
+
+def _cdf(loose, location: float) -> float | None:
+    try:
+        return float(loose._get_cdf_at(location))
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def fit_to_bounds(percentiles: Sequence[Percentile], question) -> Fit:
+    from forecasting_tools.data_models.questions import DateQuestion
+
+    points = sorted(percentiles, key=lambda p: p.percentile)
+    error = _library_error(points, question)
+    if error is None or not any(e in error for e in _TOO_FAR_ERRORS):
+        return Fit(list(percentiles), False, None)
+    lo, hi = _float_bounds(question)
+    span = hi - lo
+    if span <= 0:
+        return Fit(list(percentiles), False, "not fitted: the range is empty")
+    loose = _loose(points, question)
+    if not isinstance(question, DateQuestion):  # dates can't slip units; the caller checks them as written
+        zp = question.zero_point
+        if zp is None:
+            worst = max(max(lo - p.value, p.value - hi) for p in points) / span
+            what = "the range"
+        else:  # log-scaled: a slip is a factor, so measure it as one (a 1000x slip stays a 1000x slip)
+            worst = max(max((p.value - zp) / (hi - zp), (lo - zp) / max(p.value - zp, 1e-300)) for p in points)
+            what = "the bound (as a factor)"
+        if worst > (FAR_REFUSE if zp is None else LOG_FACTOR_REFUSE):
+            return Fit(list(percentiles), False,
+                       f"refused: a value is {worst:.0f}x {what} past a bound (units or parse slip?)")
+    below = [p for p in points if p.value < lo]
+    inside = [p for p in points if lo <= p.value <= hi]
+    above = [p for p in points if p.value > hi]
+    window = [p for p in points if lo - 0.25 * span <= p.value <= hi + 0.25 * span]
+
+    # Targets: the CDF the fit must have at each bound.
+    f_lo, f_hi = _cdf(loose, 0.0), _cdf(loose, 1.0)
+    minimum = (not window and not inside and not (below and above)
+               and (question.open_upper_bound if above else question.open_lower_bound))
+    if minimum and above:  # every point far past the open upper bound
+        f_lo = f_lo if (f_lo is not None and question.open_lower_bound) else 0.0
+        f_hi = f_lo + _MIN_INRANGE
+    elif minimum and below:  # every point far past the open lower bound
+        f_hi = f_hi if (f_hi is not None and question.open_upper_bound) else 1.0
+        f_lo = f_hi - _MIN_INRANGE
+    if (below and question.open_lower_bound and f_lo is None) or (above and question.open_upper_bound and f_hi is None):
+        return Fit(list(percentiles), False, "not fitted: no library CDF value at a bound")
+    notes: list[str] = ["in-range mass set to the minimum"] if minimum else []
+
+    lower: list[Percentile] = []
+    if below and not question.open_lower_bound:
+        lower = [Percentile(value=lo, percentile=p.percentile) for p in below]
+        notes.append(f"{len(below)} below the closed lower bound clipped to it")
+    elif below:
+        nxt = min((p.percentile for p in inside + above), default=1.0)
+        f = min(f_lo, nxt - _STEP)
+        bottom = below[0].percentile
+        far = lo - span
+        if question.zero_point is not None:  # stay above the zero point on log-scaled questions
+            far = lo - min(span, (lo - question.zero_point) / 2)
+        if f > bottom + _STEP:
+            lower = [Percentile(value=far, percentile=bottom), Percentile(value=lo, percentile=f)]
+        else:
+            lower = [Percentile(value=lo, percentile=max(bottom, f))]
+        notes.append(f"{len(below)} below the open lower bound moved; F(lower)={lower[-1].percentile:.4f}")
+    elif minimum and question.open_lower_bound and f_lo > _STEP:  # keep the mass below, as the library had it
+        lower = [Percentile(value=lo, percentile=f_lo)]
+
+    upper: list[Percentile] = []
+    if above and not question.open_upper_bound:
+        upper = [Percentile(value=hi, percentile=p.percentile) for p in above]
+        notes.append(f"{len(above)} above the closed upper bound clipped to it")
+    elif above:
+        prev = max((p.percentile for p in lower + inside), default=0.0)
+        f = max(f_hi, prev + _STEP)
+        top = above[-1].percentile
+        if f < top - _STEP:
+            upper = [Percentile(value=hi, percentile=f), Percentile(value=hi + span, percentile=top)]
+        elif top > prev + _STEP:
+            upper = [Percentile(value=hi, percentile=top)]
+        notes.append(f"{len(above)} above the open upper bound moved; "
+                     f"F(upper)={upper[0].percentile if upper else prev:.4f}")
+    elif minimum and question.open_upper_bound and f_hi < 1 - _STEP:  # keep the mass above
+        upper = [Percentile(value=hi, percentile=f_hi)]
+
+    fitted = lower + inside + upper
+    still = _library_error(fitted, question) if len(fitted) >= 2 else "fewer than 2 points left"
+    if still is not None:
+        return Fit(list(percentiles), False, f"not fitted: the fit still fails ({still.splitlines()[-1][:200]})")
+    fitted_loose = _loose(fitted, question)
+    for location, target in ((0.0, f_lo), (1.0, f_hi)):
+        got = _cdf(fitted_loose, location)
+        if target is not None and (got is None or abs(got - target) > BOUND_TOLERANCE):
+            return Fit(list(percentiles), False,
+                       f"not fitted: the CDF at a bound would move from {target:.4f} to {got}")
+    return Fit(fitted, True, "; ".join(notes))
+
+
+def parsed_matches_written(parsed: Sequence[Percentile], text: str, question) -> bool:
+    """Every parsed percentile matches the forecaster's own "Percentile NN:" line (as written, in
+    any reading G2 allows; dates to the day), with at least 3 levels found. G3 fits only then."""
+    from forecasting_tools.data_models.questions import DateQuestion
+
+    if isinstance(question, DateQuestion):
+        written = read_declared_dates(text)
+        if len(written) < 3 or set(written) != {int(round(p.percentile * 100)) for p in parsed}:
+            return False
+        for p in parsed:
+            day = written.get(int(round(p.percentile * 100)))
+            if day is None:
+                return False
+            from datetime import datetime, timezone
+
+            if abs(datetime.fromtimestamp(p.value, timezone.utc).date() - day).days > 1:
+                return False
+        return True
+    readings = read_declared_percentiles(text)
+    if len(readings) < 3 or set(readings) != {int(round(p.percentile * 100)) for p in parsed}:
+        return False  # a parse that dropped levels could drop the in-range ones
+    lower, upper = _bounds(question)
+    unit = getattr(question, "unit_of_measure", None)
+    unit_mag = unit_magnitude(unit)
+    small_range = max(abs(lower), abs(upper)) <= 1.5
+    pct = percent_question(question)
+    for p in parsed:
+        reading = readings.get(int(round(p.percentile * 100)))
+        if reading is None:
+            return False
+        if not any(abs(c - p.value) <= 0.01 * max(abs(c), abs(p.value)) + 1e-12
+                   for c in _candidates(reading, unit_mag, small_range, unit, pct)):
+            return False
+    return True
+
+
+# ---- G4: date forecasts before today -----------------------------------------------
+
+_DATE_LINE = re.compile(
+    r"percentile\s*(\d{1,2})\s*[*_]*\s*[:=]\s*[*_]*\s*(\d{4})-(\d{1,2})-(\d{1,2})", re.IGNORECASE
+)
+
+
+def read_declared_dates(text: str):
+    """The last date written for each "Percentile NN: YYYY-MM-DD" level."""
+    from datetime import date
+
+    found = {}
+    for m in _DATE_LINE.finditer(text or ""):
+        try:
+            found[int(m.group(1))] = date(int(m.group(2)), int(m.group(3)), int(m.group(4)))
+        except ValueError:
+            continue
+    return found
+
+
+def dates_before_today(parsed: Sequence[Percentile], today) -> str | None:
+    """A reason string when a parsed date percentile falls more than a day before today (a date). Usually
+    a slip (the event hasn't happened), but some questions can resolve to a past date, so the bot asks
+    again once and keeps the second answer either way."""
+    from datetime import datetime, timezone
+
+    early = [p for p in parsed if (today - datetime.fromtimestamp(p.value, timezone.utc).date()).days > 1]
+    if not early:
+        return None
+    first = min(early, key=lambda p: p.value)
+    day = datetime.fromtimestamp(first.value, timezone.utc).date()
+    return f"{len(early)} percentile(s) before today {today}, earliest p{round(first.percentile * 100)} {day}"
+
+
+def date_reminder(today) -> str:
+    """The one line added to the prompt for G4's single re-ask."""
+    return (
+        f"\n\nReminder: today is {today:%Y-%m-%d}. Some of your percentile dates are before today. If the "
+        "event has not happened yet, every percentile date should be on or after today; if part of the "
+        "answer can lie in the past, keep those dates and say why."
+    )

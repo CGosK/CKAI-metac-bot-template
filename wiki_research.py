@@ -51,7 +51,15 @@ ALWAYS_SECTIONS = re.compile(r"poll|opinion|forecast|candidate|result|standings|
 SKIP_SECTIONS = re.compile(r"(see also|references|external links|further reading|notes|bibliography|sources)$",
                            re.IGNORECASE)
 RENDER = {"start date", "end date", "date", "birth date and age", "birth date", "death date and age",
-          "convert", "cvt", "as of", "percentage", "nowrap", "small", "abbr", "lang", "efn"}
+          "convert", "cvt", "as of", "percentage", "nowrap", "small", "abbr", "lang", "efn",
+          "us$", "usd", "us dollar", "€", "eur", "£", "gbp", "¥", "jpy", "inr", "val", "nts"}
+# Currency templates: only the first positional parameter is rendered. A second one can be a year
+# ({{US$|800|1976}}) that makes Wikipedia's server adjust the figure for inflation to today's prices,
+# which would leak post-freeze information into backtests; it is never rendered, and nor is
+# {{Inflation}}. "ntsh" (a hidden sort key) is left out on purpose.
+CURRENCY = {"us$": "US$", "usd": "US$", "us dollar": "US$", "€": "€", "eur": "€", "£": "£", "gbp": "£",
+            "¥": "¥", "jpy": "¥", "inr": "₹"}
+CONVERTER_VERSION = 2  # 2: currency, val, nts and formatnum templates rendered (Dec 2026)
 NO_ARTICLES = "No articles were found."
 
 
@@ -289,6 +297,23 @@ def _render_template(t) -> str:
         return pos[0] if pos else ""
     if name == "lang":
         return pos[1] if len(pos) > 1 else ""
+    if name in CURRENCY:
+        return CURRENCY[name] + (pos[0] if pos else "")
+    if name == "val":
+        if not pos:
+            return ""
+        exponent = _param(t, "e")
+        unit = _param(t, "u") or _param(t, "ul")
+        return pos[0] + (f"×10^{exponent}" if exponent else "") + (f" {unit}" if unit else "")
+    if name == "nts":
+        return pos[0] if pos else ""
+    if name.startswith("formatnum:"):
+        number = str(t.name).strip()[len("formatnum:"):].strip()
+        try:
+            value = float(number.replace(",", ""))
+        except ValueError:
+            return number
+        return f"{value:,.0f}" if value == int(value) and "." not in number else f"{value:,}"
     return ""
 
 
@@ -371,7 +396,7 @@ def to_text(wikitext: str) -> str:
         try:
             if name.startswith("infobox"):
                 code.replace(t, "\n" + _infobox(t) + "\n")
-            elif name in RENDER:
+            elif name in RENDER or name.startswith("formatnum:"):
                 code.replace(t, _render_template(t))
             else:
                 code.remove(t)
@@ -615,6 +640,7 @@ async def research_for(q: dict, llm, api: Api = _api, include_today: bool = Fals
         "words": _words(text),
         "text": text,
         "leak": leak_scan(text, freeze),
+        "converter": CONVERTER_VERSION,
     }
 
 
