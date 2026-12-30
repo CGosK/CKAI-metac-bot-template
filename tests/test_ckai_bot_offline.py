@@ -246,7 +246,7 @@ def _parent_prompt(monkeypatch, env: dict, reverse=False):
         seen.append(prompt)
         return None
 
-    monkeypatch.setattr(main.FallTemplateBot2026, "_binary_prompt_to_forecast", capture)
+    monkeypatch.setattr(main.SpringTemplateBot2027, "_binary_prompt_to_forecast", capture)
     q = BinaryQuestion(question_text="Will X happen?", background_info="BG", resolution_criteria="CRIT",
                        fine_print="FP", page_url="test:1")
     asyncio.run(bot._run_forecast_on_binary(q, "RESEARCH TEXT"))

@@ -444,9 +444,11 @@ def mc_reparse_instructions(options: Sequence[str]) -> str:
 
 
 # ---- G3: forecasts reaching past the range -----------------------------------------
-# forecasting-tools rejects a distribution when any declared percentile lies more than 2x the
-# range past a bound, or when none lies within the range +/-25% (numeric_report.py,
-# _check_too_far_from_bounds), on open and closed bounds alike. The question is then lost. Metaculus
+# forecasting-tools up to 0.3.7 rejected a distribution when any declared percentile lay more than 2x the
+# range past a bound, or when none lay within the range +/-25% (numeric_report.py,
+# _check_too_far_from_bounds), on open and closed bounds alike. 0.3.8 keeps that rule for closed bounds only,
+# so past an open bound it accepts anything, a 1000x unit slip included. G3 therefore applies the old rule
+# itself (outside_window), and the bot drops a draw G3 can't fit, as the old library did. Metaculus
 # scores only the CDF on the range and the mass beyond each open bound, so where the far tail sits
 # doesn't change the submission. G3 moves the far tail inside the library's window and keeps the rest:
 # - open side: the points past the bound become one point at the bound carrying the library's own
@@ -461,8 +463,8 @@ def mc_reparse_instructions(options: Sequence[str]) -> str:
 #   the other bound is kept. Otherwise (points in range, near it, or on both sides) G3 keeps exactly
 #   the library's CDF at both bounds, what it would submit had the far tail been inside its window.
 # A final check refuses the fit if the CDF at either bound moved by more than BOUND_TOLERANCE from
-# that target. It does nothing when the library accepts the distribution, and refuses (returns it
-# unchanged) when a numeric value is more than FAR_REFUSE ranges past a bound (on log-scaled questions,
+# that target. It does nothing when the old rule accepts the distribution, and refuses (returns it
+# unchanged, with a note: the bot then drops the draw) when a numeric value is more than FAR_REFUSE ranges past a bound (on log-scaled questions,
 # more than LOG_FACTOR_REFUSE times the bound, measured from the zero point): that looks like a units or parse slip, and a fitted slip would
 # be a confident wrong forecast. The caller also checks that the parsed values match the forecaster's
 # written lines before using a fit (parsed_matches_written).
@@ -472,13 +474,14 @@ LOG_FACTOR_REFUSE = 100.0  # on log-scaled questions: a value more than 100x pas
 _MIN_INRANGE = 1e-3  # declared in-range mass when no declared point is in range
 _STEP = 1e-4  # smallest gap kept between declared percentiles (the library needs 5e-5)
 BOUND_TOLERANCE = 0.01  # the most the CDF at a bound may move from its target
-_TOO_FAR_ERRORS = ("far exceeding the bounds", "No declared percentiles are within")
+# The library's own out-of-range errors (0.3.7 and earlier: "the bounds"; 0.3.8: "the closed bounds").
+_TOO_FAR_ERRORS = ("far exceeding the bounds", "far exceeding the closed bounds", "No declared percentiles are within")
 
 
 class Fit(NamedTuple):
     percentiles: list[Percentile]
     fitted: bool
-    note: str | None  # None when the library accepts the input as it is
+    note: str | None  # None when the input needs no fit; a note without a fit means: don't submit this draw
 
 
 def _float_bounds(question) -> tuple[float, float]:
@@ -486,6 +489,15 @@ def _float_bounds(question) -> tuple[float, float]:
     if hasattr(lo, "timestamp"):
         return lo.timestamp(), hi.timestamp()
     return float(lo), float(hi)
+
+
+def outside_window(values: Sequence[float], lo: float, hi: float) -> bool:
+    """forecasting-tools' out-of-range rule up to 0.3.7, on open and closed bounds alike: no value within
+    the range +/-25%, or any value more than 2x the range past a bound."""
+    span = hi - lo
+    near = any(lo - 0.25 * span <= v <= hi + 0.25 * span for v in values)
+    far = any(v < lo - 2 * span or v > hi + 2 * span for v in values)
+    return far or not near
 
 
 def _library_error(percentiles: Sequence[Percentile], question) -> str | None:
@@ -538,9 +550,11 @@ def fit_to_bounds(percentiles: Sequence[Percentile], question) -> Fit:
 
     points = sorted(percentiles, key=lambda p: p.percentile)
     error = _library_error(points, question)
-    if error is None or not any(e in error for e in _TOO_FAR_ERRORS):
-        return Fit(list(percentiles), False, None)
+    if error is not None and not any(e in error for e in _TOO_FAR_ERRORS):
+        return Fit(list(percentiles), False, None)  # another problem: the library rejects it for that
     lo, hi = _float_bounds(question)
+    if not outside_window([p.value for p in points], lo, hi):
+        return Fit(list(percentiles), False, None)
     span = hi - lo
     if span <= 0:
         return Fit(list(percentiles), False, "not fitted: the range is empty")
@@ -613,6 +627,8 @@ def fit_to_bounds(percentiles: Sequence[Percentile], question) -> Fit:
 
     fitted = lower + inside + upper
     still = _library_error(fitted, question) if len(fitted) >= 2 else "fewer than 2 points left"
+    if still is None and outside_window([p.value for p in fitted], lo, hi):
+        still = "values still too far past the range"
     if still is not None:
         return Fit(list(percentiles), False, f"not fitted: the fit still fails ({still.splitlines()[-1][:200]})")
     fitted_loose = _loose(fitted, question)

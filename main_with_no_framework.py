@@ -74,6 +74,7 @@ FALL_2025_AI_BENCHMARKING_ID = "fall-aib-2025"
 SPRING_2026_AI_BENCHMARKING_ID = "spring-aib-2026"
 SUMMER_2026_AI_BENCHMARKING_ID = 33022  # https://www.metaculus.com/tournament/summer-futureeval-2026/
 FALL_2026_AI_BENCHMARKING_ID = 33121  # https://www.metaculus.com/tournament/fall-futureeval-2026/
+SPRING_2027_AI_BENCHMARKING_ID = 33232  # https://www.metaculus.com/tournament/spring-futureeval-2027/
 
 CURRENT_MINIBENCH_ID = "minibench"
 
@@ -88,7 +89,7 @@ AI_2027_TOURNAMENT_ID = "ai-2027"
 # https://www.metaculus.com/tournament/bot-testing-area/
 BOT_TESTING_AREA_ID = "bot-testing-area"
 
-TOURNAMENT_ID = FALL_2026_AI_BENCHMARKING_ID
+TOURNAMENT_ID = SPRING_2027_AI_BENCHMARKING_ID
 
 
 ######################### HELPER FUNCTIONS #########################
@@ -246,22 +247,23 @@ CONCURRENT_REQUESTS_LIMIT = 5
 llm_rate_limiter = asyncio.Semaphore(CONCURRENT_REQUESTS_LIMIT)
 
 
-async def call_llm(prompt: str, model: str = "gpt-4o", temperature: float = 0.3) -> str:
+async def call_llm(prompt: str, model: str = "gpt-6-sol", temperature: float | None = None) -> str:
     """
     Makes a streaming completion request to OpenAI's API with concurrent request limiting.
     """
 
-    # Remove the base_url parameter to call the OpenAI API directly
-    # Also checkout the package 'litellm' for one function that can call any model from any provider
+    # Check out the package 'litellm' for one function that can call any model from any provider
     # Also checkout OpenRouter for allowing one API key for many providers (especially powerful if combined with litellm)
     client = AsyncOpenAI()
+    # gpt-6 models reject the temperature parameter, so only send it when set
+    optional_params = {"temperature": temperature} if temperature is not None else {}
 
     async with llm_rate_limiter:
         response = await client.chat.completions.create(
             model=model,
             messages=[{"role": "user", "content": prompt}],
-            temperature=temperature,
             stream=False,
+            **optional_params,
         )
         answer = response.choices[0].message.content
         if answer is None:
@@ -296,7 +298,7 @@ def call_perplexity(question: str) -> str:
         "content-type": "application/json",
     }
     payload = {
-        "model": "llama-3.1-sonar-huge-128k-online",
+        "model": "sonar-pro",
         "messages": [
             {
                 "role": "system",  # this is a system prompt designed to guide the perplexity assistant

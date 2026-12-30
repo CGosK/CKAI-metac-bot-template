@@ -116,7 +116,7 @@ from claude_cli_llm import (  # noqa: E402
 import numeric_guards  # noqa: E402
 import pooling  # noqa: E402
 import wiki_research  # noqa: E402
-from main import FallTemplateBot2026  # noqa: E402
+from main import SpringTemplateBot2027  # noqa: E402
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
@@ -808,7 +808,7 @@ class LiveWiki:
         return "" if row["text"] == wiki_research.NO_ARTICLES else row["text"]
 
 
-class CkaiBot(FallTemplateBot2026):
+class CkaiBot(SpringTemplateBot2027):
     """The template bot with a round-robin model ensemble for forecasting."""
 
     def __init__(self, *args, forecaster_models: list[str] | None = None, **kwargs):
@@ -1155,20 +1155,21 @@ class CkaiBot(FallTemplateBot2026):
     # ---- Guards G3 and G4 (numeric_guards.py; benchmarks/PLAN-dryrun-fixes.md, local) ----
 
     def _guard_g3(self, percentile_list, reasoning: str, question):
-        """Fit a forecast the library would reject for reaching too far past the range, when the
-        parsed values match what the forecaster wrote. Otherwise the list is returned unchanged."""
+        """Fit a forecast that reaches too far past the range, when the parsed values match what the
+        forecaster wrote. A forecast in no need of a fit is returned unchanged. One that can't be fitted
+        (a likely units or parse slip) raises ValueError, so the draw is dropped: forecasting-tools
+        rejected these itself up to 0.3.7, but 0.3.8 accepts any value past an open bound."""
         fit = numeric_guards.fit_to_bounds(percentile_list, question)
         if fit.note is None:
             return percentile_list
+        problem = None
         if not fit.fitted:
-            logger.warning(f"Guard G3: {fit.note} for {question.page_url}.")
-            return percentile_list
-        if not numeric_guards.parsed_matches_written(percentile_list, reasoning, question):
-            logger.warning(
-                f"Guard G3: not fitted for {question.page_url}: the parsed values don't match the "
-                "forecaster's written percentiles."
-            )
-            return percentile_list
+            problem = fit.note
+        elif not numeric_guards.parsed_matches_written(percentile_list, reasoning, question):
+            problem = "not fitted: the parsed values don't match the forecaster's written percentiles"
+        if problem:
+            logger.warning(f"Guard G3: {problem} for {question.page_url}; the draw is dropped.")
+            raise ValueError(f"Guard G3: {problem} for {question.page_url}")
         logger.warning(f"Guard G3: fitted to bounds for {question.page_url}: {fit.note}")
         return fit.percentiles
 
@@ -1302,13 +1303,14 @@ _TOURNAMENT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 def tournament_id(kind: str) -> int | str:
     """The tournament to forecast for "futureeval", "minibench" or
-    "metaculus_cup": its variable if set (a number or a slug), else the library's
-    current id. Raises ValueError on a malformed value."""
+    "metaculus_cup": its variable if set (a number or a slug), else this season's
+    built-in id. Raises ValueError on a malformed value."""
     var = TOURNAMENT_ID_VARS[kind]
     raw = _env(var)
     if raw is None:
         return {
-            "futureeval": MetaculusClient.CURRENT_AI_COMPETITION_ID,
+            # As in main.py: the library's CURRENT_AI_COMPETITION_ID is still Fall 2026 in 0.3.8.
+            "futureeval": MetaculusClient.FE_SPRING_2027_ID,
             "minibench": MetaculusClient.CURRENT_MINIBENCH_ID,
             "metaculus_cup": MetaculusClient.CURRENT_METACULUS_CUP_ID,
         }[kind]

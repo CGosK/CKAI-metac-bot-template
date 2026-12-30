@@ -47,6 +47,10 @@ STUB = textwrap.dedent(
     mode = {mode!r}
     argv = sys.argv[1:]
     model = argv[argv.index("--model") + 1]
+    tools = sorted(t for t in argv[argv.index("--tools") + 1].split(",") if t)
+    print(json.dumps({{"type": "system", "subtype": "init", "tools": tools, "model": model, "mcp_servers": [],
+                      "permissionMode": argv[argv.index("--permission-mode") + 1] if "--permission-mode" in argv
+                      else "default", "claude_code_version": "0.0.0"}}), flush=True)
     window = {{"five_hour": {{"utilization": 0.1, "resets" "At": time.time() + 3600, "status": "allowed"}}}}
     info = {{"status": "allowed", "isUsing" "Overage": False, "unified" "Windows": window}}
     print(json.dumps({{"type": "rate_limit_event", "rate_limit" "_info": info}}), flush=True)

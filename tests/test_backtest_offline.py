@@ -131,12 +131,12 @@ def test_date_stub_sets_today_in_prompt(monkeypatch):
     async def capture(self, question, prompt):
         captured["prompt"] = prompt
 
-    monkeypatch.setattr(main.FallTemplateBot2026, "_binary_prompt_to_forecast", capture)
-    bot = object.__new__(main.FallTemplateBot2026)
+    monkeypatch.setattr(main.SpringTemplateBot2027, "_binary_prompt_to_forecast", capture)
+    bot = object.__new__(main.SpringTemplateBot2027)
 
     async def go():
         run._freeze_date.set(datetime.fromisoformat("2026-08-06T00:00:00+00:00"))
-        await main.FallTemplateBot2026._run_forecast_on_binary(
+        await main.SpringTemplateBot2027._run_forecast_on_binary(
             bot, run.to_question({"id": "x", "question": "Q?", "background": "", "criteria": "C"}), ""
         )
 

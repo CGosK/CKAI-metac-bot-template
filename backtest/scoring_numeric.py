@@ -112,6 +112,12 @@ def submitted(percentiles: list[list[float]], lower: float, upper: float) -> lis
 
 
 def strict_ok(percentiles: list[list[float]], lower: float, upper: float) -> bool:
+    """Whether the live parser of rounds 7 and 9 (forecasting-tools 0.3.7) would accept this forecast.
+    0.3.8 dropped the out-of-range rule for open bounds, so it is applied here to keep the rounds' scores."""
+    from numeric_guards import outside_window
+
+    if outside_window([v for _, v in percentiles], lower, upper):
+        return False
     try:
         library_cdf(percentiles, lower, upper, strict=True)
         return True

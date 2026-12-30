@@ -65,17 +65,17 @@ def test_template_research_uses_the_class_level_limiter():
     """The test above guards this limiter; if the template changes it, look again."""
     import main
 
-    assert "async with self._concurrency_limiter:" in inspect.getsource(main.FallTemplateBot2026.run_research)
-    assert isinstance(main.FallTemplateBot2026.__dict__["_concurrency_limiter"], asyncio.Semaphore)
+    assert "async with self._concurrency_limiter:" in inspect.getsource(main.SpringTemplateBot2027.run_research)
+    assert isinstance(main.SpringTemplateBot2027.__dict__["_concurrency_limiter"], asyncio.Semaphore)
 
 
 # ---- R1: tournament ids ----------------------------------------------------------
 
-def test_tournament_ids_default_to_the_library():
+def test_tournament_ids_default_to_this_season():
     import ckai_bot
     from forecasting_tools import MetaculusClient
 
-    assert ckai_bot.tournament_id("futureeval") == MetaculusClient.CURRENT_AI_COMPETITION_ID
+    assert ckai_bot.tournament_id("futureeval") == MetaculusClient.FE_SPRING_2027_ID == 33232
     assert ckai_bot.tournament_id("minibench") == MetaculusClient.CURRENT_MINIBENCH_ID
     assert ckai_bot.tournament_id("metaculus_cup") == MetaculusClient.CURRENT_METACULUS_CUP_ID
 
@@ -371,7 +371,7 @@ def _main(monkeypatch, *, credit=("ok", "fine"), bot=None, listing=None, dry_run
     monkeypatch.setattr(ckai_bot, "build_bot", lambda publish, models: bot)
     client = _ListingClient(listing or {})
     fake_client_class = type(
-        "FakeClient", (), {"__new__": lambda cls: client, "CURRENT_AI_COMPETITION_ID": 111,
+        "FakeClient", (), {"__new__": lambda cls: client, "FE_SPRING_2027_ID": 111,
                            "CURRENT_MINIBENCH_ID": "minibench", "CURRENT_METACULUS_CUP_ID": 222},
     )
     monkeypatch.setattr(ckai_bot, "MetaculusClient", fake_client_class)
@@ -445,7 +445,7 @@ def test_research_failures_are_counted(monkeypatch):
     async def broken(self, question):
         raise RuntimeError("AskNews quota")
 
-    monkeypatch.setattr(main.FallTemplateBot2026, "run_research", broken)
+    monkeypatch.setattr(main.SpringTemplateBot2027, "run_research", broken)
     q = SimpleNamespace(page_url="https://example.test/q/9")
     assert asyncio.run(bot.run_research(q)) == ""
     assert bot.research_count == 1

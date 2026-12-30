@@ -66,7 +66,7 @@ def template_prompt(kind: str, question, monkeypatch) -> str:
         return prompt
 
     monkeypatch.setattr(ckai_bot.CkaiBot, hook, capture)
-    return asyncio.run(getattr(main.FallTemplateBot2026, run)(bot, question, "Research text."))
+    return asyncio.run(getattr(main.SpringTemplateBot2027, run)(bot, question, "Research text."))
 
 
 # ---- prompts_r9.apply on the template's real prompts ------------------------------------

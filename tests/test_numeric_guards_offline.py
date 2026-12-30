@@ -76,7 +76,9 @@ def percentile_text(values, suffix=""):
     [
         ("linear sensible", numeric_q(), [1e6, 1.5e6, 2e6, 2.4e6, 3e6, 3.5e6], True),
         ("linear, written in millions", numeric_q(), [1.0, 1.5, 2.0, 2.4, 3.0, 3.5], True),
-        ("linear, 1000x too big", numeric_q(), [1e9, 1.5e9, 2e9, 2.4e9, 3e9, 3.5e9], False),
+        ("linear, 1000x too big, closed", numeric_q(open_upper_bound=False), [1e9, 1.5e9, 2e9, 2.4e9, 3e9, 3.5e9], False),
+        # 0.3.8 accepts anything past an open bound; guard G3 stops the slips (test_dryrun_fixes_offline.py).
+        ("linear, 1000x too big, open", numeric_q(), [1e9, 1.5e9, 2e9, 2.4e9, 3e9, 3.5e9], True),
         ("log sensible", numeric_q(upper_bound=1e6, lower_bound=1, open_lower_bound=True, zero_point=0),
          [10, 50, 200, 1000, 5000, 20000], True),
         ("log near lower", numeric_q(upper_bound=1e6, lower_bound=1, open_lower_bound=True, zero_point=0),
@@ -86,7 +88,7 @@ def percentile_text(values, suffix=""):
         ("log above open upper", numeric_q(upper_bound=1e6, lower_bound=1, open_lower_bound=True, zero_point=0),
          [2e5, 5e5, 9e5, 1.2e6, 1.5e6, 2e6], True),
         ("log far above open upper", numeric_q(upper_bound=1e6, lower_bound=1, open_lower_bound=True, zero_point=0),
-         [3e6, 3.2e6, 3.4e6, 3.6e6, 3.8e6, 4e6], False),
+         [3e6, 3.2e6, 3.4e6, 3.6e6, 3.8e6, 4e6], True),
     ],
 )
 def test_library_numeric_cases(label, question, values, ok):
@@ -496,7 +498,7 @@ def test_pin_multiple_choice_matches_template(monkeypatch):
     fake_reasoning(monkeypatch, "Red: 50%, Blue – dark: 30%, Green: 20%", template_seen)
     template, ours = Capture([mc_answer]), Capture([mc_answer])
     monkeypatch.setattr(main, "structure_output", template)
-    a = asyncio.run(main.FallTemplateBot2026._multiple_choice_prompt_to_forecast(bot, q, "PROMPT"))
+    a = asyncio.run(main.SpringTemplateBot2027._multiple_choice_prompt_to_forecast(bot, q, "PROMPT"))
     fake_reasoning(monkeypatch, "Red: 50%, Blue – dark: 30%, Green: 20%", ours_seen)
     monkeypatch.setattr(main, "structure_output", ours)
     b = asyncio.run(bot._multiple_choice_prompt_to_forecast(q, "PROMPT"))
@@ -519,7 +521,7 @@ def test_pin_numeric_matches_template(monkeypatch):
     monkeypatch.setattr(main, "structure_output", template)
     template_seen, ours_seen = [], []
     fake_reasoning(monkeypatch, percentile_text(values), template_seen)
-    a = asyncio.run(main.FallTemplateBot2026._numeric_prompt_to_forecast(bot, q, "PROMPT"))
+    a = asyncio.run(main.SpringTemplateBot2027._numeric_prompt_to_forecast(bot, q, "PROMPT"))
     fake_reasoning(monkeypatch, percentile_text(values), ours_seen)
     monkeypatch.setattr(main, "structure_output", ours)
     b = asyncio.run(bot._numeric_prompt_to_forecast(q, "PROMPT"))

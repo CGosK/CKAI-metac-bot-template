@@ -56,6 +56,11 @@ def percentiles(draw):
     return [Percentile(percentile=p, value=v) for p, v in draw]
 
 
+def old_rule_rejects(p, q) -> bool:
+    """forecasting-tools 0.3.7's out-of-range rule, which lost these questions; 0.3.8 dropped it for open bounds."""
+    return ng.outside_window([x.value for x in p], *ng._float_bounds(q))
+
+
 def in_range_mass(dist) -> float:
     cdf = dist.get_cdf()
     return cdf[-1].percentile - cdf[0].percentile
@@ -86,8 +91,7 @@ def test_g3_rescues_both_lost_questions_on_every_draw():
         q = question_from(shape)
         for draw in shape["draws"]:
             p = percentiles(draw)
-            with pytest.raises(ValueError):
-                NumericDistribution.from_question(p, q)  # lost today
+            assert old_rule_rejects(p, q)  # lost in dry run 1
             fit = ng.fit_to_bounds(p, q)
             assert fit.fitted, fit.note
             dist = NumericDistribution.from_question(fit.percentiles, q)
@@ -119,7 +123,7 @@ def test_g3_uses_the_minimum_when_nothing_is_near_the_range():
         assert 0.009 < mass < 0.013
 
 
-def test_g3_changes_nothing_the_library_accepts_on_the_dry_run():
+def test_g3_changes_nothing_the_old_rule_accepts_on_the_dry_run():
     """Replays every numeric and date draw of the dry run: only the two lost questions change, so no
     pooled forecast on the other 38 questions moves."""
     changed, accepted = set(), 0
@@ -128,11 +132,10 @@ def test_g3_changes_nothing_the_library_accepts_on_the_dry_run():
         for draw in shape["draws"]:
             p = percentiles(draw)
             fit = ng.fit_to_bounds(p, q)
-            try:
-                NumericDistribution.from_question(p, q)
-            except ValueError:
+            if old_rule_rejects(p, q):
                 changed.add(shape["question_id"])
                 continue
+            NumericDistribution.from_question(p, q)  # the library accepts it too
             accepted += 1
             assert not fit.fitted and fit.note is None and fit.percentiles == p
     assert changed == {27552, 42673}
@@ -245,8 +248,34 @@ def test_bot_numeric_not_fitted_when_parse_differs(monkeypatch):
     values = [40, 60, 80, 95, 150, 450]
     fake_reasoning(monkeypatch, percentile_text([40, 60, 80, 95, 150, 300]))
     monkeypatch.setattr(main, "structure_output", Capture([pct(values)]))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="don't match the forecaster's written"):
         asyncio.run(bot._numeric_prompt_to_forecast(q, "PROMPT"))
+
+
+def test_the_library_no_longer_stops_a_slip_past_an_open_bound():
+    """Why G3 carries the rule itself. If this fails, the library has changed again: re-read G3."""
+    q = numeric_q(upper_bound=100, lower_bound=0, open_upper_bound=True)
+    NumericDistribution.from_question(pct([4e4, 6e4, 8e4, 9.5e4, 1.1e5, 1.5e5]), q)  # accepted, all past the bound
+    closed = numeric_q(upper_bound=100, lower_bound=0, open_upper_bound=False)
+    with pytest.raises(ValueError):
+        NumericDistribution.from_question(pct([4e4, 6e4, 8e4, 9.5e4, 1.1e5, 1.5e5]), closed)
+
+
+@pytest.mark.parametrize("open_upper", [True, False])
+def test_bot_drops_a_unit_slip_past_the_range(monkeypatch, open_upper):
+    """The forecaster wrote and the parser read the same 1000x values, so G2 has nothing to compare."""
+    bot, q = make_bot(), numeric_q(upper_bound=100, lower_bound=0, open_upper_bound=open_upper, unit_of_measure="")
+    values = [40000, 60000, 80000, 95000, 110000, 150000]
+    fake_reasoning(monkeypatch, percentile_text(values))
+    monkeypatch.setattr(main, "structure_output", Capture([pct(values), pct(values)]))
+    with pytest.raises(ValueError, match="Guard G3: refused"):
+        asyncio.run(bot._numeric_prompt_to_forecast(q, "PROMPT"))
+
+
+def test_outside_window_edges():
+    assert not ng.outside_window([0, 300], 0, 100)  # exactly 2x the range past
+    assert ng.outside_window([0, 300.1], 0, 100) and ng.outside_window([50, -200.1], 0, 100)
+    assert not ng.outside_window([125], 0, 100) and ng.outside_window([125.1], 0, 100)
 
 
 def freeze_today(monkeypatch, day: datetime):
@@ -270,7 +299,7 @@ def test_pin_date_matches_template(monkeypatch):
     template, ours = Capture([date_pcts(days)]), Capture([date_pcts(days)])
     fake_reasoning(monkeypatch, date_text(days), template_seen)
     monkeypatch.setattr(main, "structure_output", template)
-    a = asyncio.run(main.FallTemplateBot2026._date_prompt_to_forecast(bot, q, "PROMPT"))
+    a = asyncio.run(main.SpringTemplateBot2027._date_prompt_to_forecast(bot, q, "PROMPT"))
     fake_reasoning(monkeypatch, date_text(days), ours_seen)
     monkeypatch.setattr(main, "structure_output", ours)
     b = asyncio.run(bot._date_prompt_to_forecast(q, "PROMPT"))

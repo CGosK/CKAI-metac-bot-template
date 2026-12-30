@@ -11,7 +11,7 @@ This fork runs `ckai_bot.py`, a thin layer on Metaculus's template bot (`main.py
 - **Dry run:** `--dry-run` (or `DRY_RUN=true`) forecasts without posting anything and saves the reports to `forecast_reports/`. The Test Bot workflow is a dry run unless you untick the box.
 - **Schedules off:** the FutureEval, MiniBench and Metaculus Cup workflows run only by hand until you uncomment their schedules for the season.
 - **One tournament per workflow:** `--mode futureeval` and `--mode minibench` each forecast one tournament (`--mode tournament` still does both). The two workflows have their own concurrency groups, so a MiniBench burst can't hold up FutureEval's short windows (real questions are open 1.5 to 3 hours). Their schedules, once uncommented, run every 5 minutes; jobs time out after 40 minutes.
-- **Tournament ids from settings:** `AI_COMPETITION_ID`, `MINIBENCH_ID` and `METACULUS_CUP_ID` (a number or a slug) override the ids in the pinned `forecasting-tools`, so a season can start before Metaculus's template update. Unset, the library's ids apply.
+- **Tournament ids from settings:** `AI_COMPETITION_ID`, `MINIBENCH_ID` and `METACULUS_CUP_ID` (a number or a slug) override the built-in ids (FutureEval: this season's, Spring 2027, 33232; the others: the pinned `forecasting-tools`), so a season can start before Metaculus's template update. Unset, the library's ids apply.
 - **MiniBench research:** `MINIBENCH_RESEARCHER_MODEL` and `MINIBENCH_WIKI_RESEARCH`, if set, replace `RESEARCHER_MODEL` and `WIKI_RESEARCH` in the MiniBench workflow only (for example, to keep AskNews's monthly quota for FutureEval).
 - **Alarms fail the run:** after posting, a published FutureEval or MiniBench run lists its tournament's open questions and fails if one has gone 45 minutes without a forecast or closes within 30 minutes without one. A FutureEval run with nothing open also fails if nothing in the tournament has opened or closed for 6 days (2026's longest quiet spell was about 4.4 days), which catches a stale tournament id; turn the schedules off between seasons, or this fails every run. A question whose research raised (AskNews out of quota, for example) also fails the run. GitHub emails on failed runs. Before forecasting, the bot reads the OpenRouter key's remaining limit: below `CREDIT_FLOOR_USD` (default 5) it stops; below 20% of the limit it warns. This needs a spending limit on the key (set it to the credit grant in OpenRouter's key settings); without one, published runs show a warning that the guard is off. The log shows status words, not amounts.
 - **Kill switch:** `gh workflow disable "Forecast on new AI tournament questions"` (or `"Forecast on MiniBench questions"`) stops a schedule at once.
@@ -73,7 +73,7 @@ This tutorial shows you how to set up our template bot so you can start forecast
 
 [![Watch the tutorial](https://cdn.loom.com/sessions/thumbnails/fc3c1a643b984a15b510647d8f760685-42b452e1ab7d2afa-full-play.gif)](https://www.loom.com/share/fc3c1a643b984a15b510647d8f760685?sid=29b502e0-cf64-421e-82c0-3a78451159ed)
 
-If you run into trouble, reach out to `ben [at] metaculus [.com]`
+If you run into trouble, reach out to support@metaculus.com
 
 
 ## Quick start -> Fork and use Github Actions
@@ -82,10 +82,10 @@ The easiest way to use this repo is to fork it, paste in two API keys, and click
 1) **Fork the repository**: go to the [repository](https://github.com/Metaculus/metac-bot-template) and click **Fork** in the top right.
 2) **Add your two API keys as repository secrets**: in your fork, go to `Settings → Secrets and variables → Actions → New repository secret`. Add these two (names must match exactly, all caps):
    - **`METACULUS_TOKEN`** — create one at https://www.metaculus.com/futureeval/participate/ (see the [resources page](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#creating-your-bot-account-and-metaculus-token) if you get stuck).
-   - **`OPENROUTER_API_KEY`** — get free credits via [this form](https://forms.gle/aQdYMq9Pisrf1v7d8), or make your own key on [OpenRouter](https://openrouter.ai/). You can also use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`, `ASKNEWS_SECRET`, etc. — these all work out of the box if you set them.
+   - **`OPENROUTER_API_KEY`** — make your own key on [OpenRouter](https://openrouter.ai/). Metaculus supports non-commercial bots with a proven track record (e.g. a top 5% MiniBench ranking) with LLM credit grants each season via [this form](https://forms.gle/aQdYMq9Pisrf1v7d8) (while budget remains). You can also use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`, `ASKNEWS_SECRET`, etc. — these all work out of the box if you set them.
 3) **Enable Actions**: click the `Actions` tab, then click `I understand my workflows, go ahead and enable them`.
 4) **Run the test workflow to confirm everything works**: go to `Actions → Test Bot → Run workflow → Run workflow` (green button). This forecasts on whatever's currently open in the [bot-testing-area tournament](https://www.metaculus.com/tournament/bot-testing-area/) so you can verify your setup posts forecasts to Metaculus end-to-end. Once the run finishes (~3–5 min), [switch to your bot account](#seeing-your-bots-forecasts) on Metaculus to check that the forecasts landed. They won't show up on your human account.
-5) **You're done! (and participation form)**: The `Forecast on new AI tournament questions` workflow is already enabled and will run every 20 minutes, picking up any new tournament questions and skipping ones it has already forecast on. Before you start submitting forecasts, all participants are required to fill out the first section of our [participation](https://forms.gle/aQdYMq9Pisrf1v7d8) form. There are only 3 required questions, so it should be pretty quick. This form is used to help us learn about the demographics and motivations of our community in FutureEval, amplify individual projects/research, and also to collect applications for LLM credits.
+5) **You're done! (and participation form)**: The `Forecast on new AI tournament questions` workflow is already enabled and will run every 20 minutes, picking up any new tournament questions and skipping ones it has already forecast on. Before you start submitting forecasts, all participants are required to fill out the first section of our [participation](https://forms.gle/aQdYMq9Pisrf1v7d8) form each season. There are only 3 required questions, so it should be pretty quick. This form is used to help us learn about the demographics and motivations of our community in FutureEval, amplify individual projects/research, and also to collect applications for LLM credits.
 
 To pause your bot, go to `Actions → Forecast on new AI tournament questions → ... (top right) → Disable workflow`.
 
@@ -179,7 +179,7 @@ uv run python main_with_no_framework.py
 This file has no `--mode` flag; it's controlled by the constants at the top of the file (`SUBMIT_PREDICTION`, `USE_EXAMPLE_QUESTIONS`, `TOURNAMENT_ID`, etc.). Flip `USE_EXAMPLE_QUESTIONS = True` to point it at the bot-testing-area tournament instead of the live AIB.
 
 To stop publishing forecasts (dry-run mode):
-- `main.py`: set `publish_reports_to_metaculus=False` in the `FallTemplateBot2026(...)` constructor near the bottom.
+- `main.py`: set `publish_reports_to_metaculus=False` in the `SpringTemplateBot2027(...)` constructor near the bottom.
 - `main_with_no_framework.py`: set `SUBMIT_PREDICTION = False` at the top.
 
 ## Reviewing how your bot did
@@ -289,9 +289,14 @@ These tags are likely useful for extracting the pieces that you need for your pi
 
 ## Integrations
 
-The **[integrations/](integrations/)** folder contains example scripts that integrate third-party tools with the bot template. 
+The **[integrations/](integrations/)** folder contains example scripts that integrate third-party tools with the bot template:
+- **[LightningRod SDK](integrations/README.md#lightningrod-sdk)**: generates forecasting questions from news, to benchmark or train on.
+- **[Bot Review](integrations/README.md#bot-review)**: scores your bot's resolved forecasts and shows its reasoning.
+- **[Keenable](integrations/README.md#keenable)**: web search researcher that works without an API key.
 
-See the [integrations README](integrations/README.md) for available integrations and how to add your own.
+See the [integrations README](integrations/README.md) for setup and how to add your own.
 
 ## Ideas for bot improvements
 You can find some ideas of what you can do to improve this template by taking a look at what other bots have done [here](https://www.metaculus.com/notebooks/43497/what-are-other-bots-doing/). You can also look at research done by Metaculus and the field in the [research section](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#research-reports-and-overview-of-the-field) of the bot resources page. Asking an LLM to read through everything and give ideas may be a decent place to start. Please try to do something new, or something that is a spinoff (or better implementation) of what others have done. We don't want to test the same idea multiple times.
+
+If you want to build an agentic bot (one that gets tools and decides its own research), see [docs/agentic_bot_spec.md](docs/agentic_bot_spec.md) for a suggested spec based on the agentic bots Metaculus runs.

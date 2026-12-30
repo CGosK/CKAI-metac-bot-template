@@ -129,7 +129,7 @@ def test_claude_cli_refusals_still_stop_research(monkeypatch):
     async def refuse(self, question):
         raise ckai_bot.ClaudeCliRefused("no")
 
-    monkeypatch.setattr(main.FallTemplateBot2026, "run_research", refuse)
+    monkeypatch.setattr(main.SpringTemplateBot2027, "run_research", refuse)
     bot, _ = _bot(monkeypatch)
     with pytest.raises(ckai_bot.ClaudeCliRefused):
         asyncio.run(bot.run_research(_question()))
@@ -206,7 +206,7 @@ def test_summary_leaves_out_wikipedia(monkeypatch):
         seen.append(research)
         return "summary"
 
-    monkeypatch.setattr(main.FallTemplateBot2026, "summarize_research", fake_summary)
+    monkeypatch.setattr(main.SpringTemplateBot2027, "summarize_research", fake_summary)
     question = _question()
     research = asyncio.run(bot.run_research(question))
     assert asyncio.run(bot.summarize_research(question, research)) == "summary"
@@ -333,7 +333,7 @@ def test_failed_claude_cli_research_call_is_not_hidden(monkeypatch):
     async def fails(self, question):
         raise ckai_bot.ClaudeCliCallFailed("claude-cli/claude-test call failed")
 
-    monkeypatch.setattr(main.FallTemplateBot2026, "run_research", fails)
+    monkeypatch.setattr(main.SpringTemplateBot2027, "run_research", fails)
     bot, _ = _bot(monkeypatch)
     with pytest.raises(ckai_bot.ClaudeCliCallFailed):
         asyncio.run(bot.run_research(_question()))
