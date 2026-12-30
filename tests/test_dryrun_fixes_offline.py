@@ -281,6 +281,8 @@ OPEN = dict(open_lower_bound=True, open_upper_bound=True, unit_of_measure="")
     ([0, 0, 0, 7, 10, 12], dict(lower_bound=1, upper_bound=20), 0.43),
     ([1, 1, 5, 40, 200, 700], dict(lower_bound=1, upper_bound=1000, zero_point=0), 0.1),
     ([0, 0, 2, 5, 20, 100], dict(lower_bound=1, upper_bound=1000, zero_point=0), 0.2),  # at the zero point
+    ([0, 0, 5, 5, 50, 1000], dict(lower_bound=10, upper_bound=100_000, zero_point=0), 0.65),  # and repeats above it
+    ([0, 0, 5, 5, 5, 1000], dict(lower_bound=10, upper_bound=100_000, zero_point=0), 0.8),
 ])
 def test_low_repeats_no_longer_lose_the_question(monkeypatch, values, kw, below):
     """These passed from_question and raised in get_cdf() at pooling, which lost the question."""

@@ -663,7 +663,7 @@ def separate_low_repeats(percentiles: Sequence[Percentile], question) -> list[Pe
         lower = max((x for x in values if x < v), default=None)
         if zero is not None and v <= zero < lo:
             lower, near = zero, min(higher, lo)
-            v = near - _LOW_REPEAT_GAP * (near - zero)
+            v = near - 1e-3 * (near - zero)  # well clear of `higher`, whose own repeats may spread down
         gap = _LOW_REPEAT_GAP * (hi - lo)
         if zero is not None and zero < lo:
             gap = min(gap, _LOW_REPEAT_GAP * (v - zero))
