@@ -1114,7 +1114,7 @@ class CkaiBot(SpringTemplateBot2027):
 
     async def _numeric_prompt_to_forecast(self, question, prompt: str):
         import main
-        from forecasting_tools import NumericDistribution, Percentile
+        from forecasting_tools import Percentile
 
         prompt = self._apply_arm("numeric", prompt, question)
         if self._numeric_percentiles == 11 and not isinstance(question, DiscreteQuestion) and self._prompt_arm != "num11":
@@ -1146,9 +1146,7 @@ class CkaiBot(SpringTemplateBot2027):
                 raise ValueError(f"Guard G2: units mismatch suspected for {question.page_url}: {problem}")
             logger.warning(f"Guard G2: the re-parse for {question.page_url} fixed the units.")
         percentile_list = self._guard_g3(percentile_list, reasoning, question)
-        percentile_list = numeric_guards.separate_low_repeats(percentile_list, question)
-        prediction = NumericDistribution.from_question(percentile_list, question)
-        prediction.get_cdf()  # raises here if unusable: this draw is dropped, not the whole question at pooling
+        prediction = numeric_guards.build_distribution(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
@@ -1181,7 +1179,7 @@ class CkaiBot(SpringTemplateBot2027):
         forecaster call and parser instructions are pinned to the template by
         tests/test_numeric_guards_offline.py::test_pin_date_matches_template."""
         import main
-        from forecasting_tools import DatePercentile, NumericDistribution, Percentile, clean_indents
+        from forecasting_tools import DatePercentile, Percentile, clean_indents
 
         parsing_instructions = clean_indents(
             f"""
@@ -1226,9 +1224,7 @@ class CkaiBot(SpringTemplateBot2027):
             else:
                 logger.warning(f"Guard G4: the re-ask for {question.page_url} gave dates from today on.")
         percentile_list = self._guard_g3(percentile_list, reasoning, question)
-        percentile_list = numeric_guards.separate_low_repeats(percentile_list, question)
-        prediction = NumericDistribution.from_question(percentile_list, question)
-        prediction.get_cdf()  # raises here if unusable: this draw is dropped, not the whole question at pooling
+        prediction = numeric_guards.build_distribution(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )

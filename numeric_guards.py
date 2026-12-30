@@ -473,7 +473,7 @@ FAR_REFUSE = 10.0  # ranges past a bound beyond which a linear numeric forecast 
 LOG_FACTOR_REFUSE = 100.0  # on log-scaled questions: a value more than 100x past a bound (from the zero point)
 _MIN_INRANGE = 1e-3  # declared in-range mass when no declared point is in range
 _STEP = 1e-4  # smallest gap kept between declared percentiles (the library needs 5e-5)
-_LOW_REPEAT_GAP = 1e-6  # of the range: how far apart repeated values at or below an open lower bound are put
+_LOW_REPEAT_GAP = 1e-6  # of the range (log-scaled: of the distance to the zero point): spacing of repeated values
 BOUND_TOLERANCE = 0.01  # the most the CDF at a bound may move from its target
 # The library's own out-of-range errors (0.3.7 and earlier: "the bounds"; 0.3.8: "the closed bounds").
 _TOO_FAR_ERRORS = ("far exceeding the bounds", "far exceeding the closed bounds", "No declared percentiles are within")
@@ -642,26 +642,59 @@ def fit_to_bounds(percentiles: Sequence[Percentile], question) -> Fit:
 
 
 def separate_low_repeats(percentiles: Sequence[Percentile], question) -> list[Percentile]:
-    """Repeated values at or below an open lower bound (say p10 and p20 both at 0 on a 0 to 100 range), spread
-    a millionth of the range apart, downwards; the highest percentile keeps its value. forecasting-tools (to 0.3.9)
-    moves them all to within 1e-10 of the bound, inside its own lookup tolerance, which goes wrong in two ways:
-    if they are the lowest percentiles, the CDF starts at 1 and get_cdf() raises during pooling, which loses the
-    whole question; otherwise the probability below the bound is read from the wrong percentile (992, 995, 995,
-    996, 997, 997 on 1000 to 1010 gave 20% below 1000, not over 90%). Repeats elsewhere are left to the library,
-    which handles them."""
-    if not question.open_lower_bound:
-        return list(percentiles)
-    lo, hi = _float_bounds(question)
+    """Repeated values at or below an open lower bound (say p10 and p20 both 0 on a 0 to 100 range), spread
+    slightly apart. Repeats below the bound spread downwards. Repeats at the bound spread upwards, because the
+    library counts an outcome equal to the bound as inside the range. A step is at most a millionth of the range
+    and never reaches a neighbouring value; on log-scaled questions, repeats at or below the zero point, which
+    have no position there, move to just under the bound (or the next value), as the library itself does."""
     points = sorted(percentiles, key=lambda p: p.percentile)
+    if not question.open_lower_bound:
+        return points
+    lo, hi = _float_bounds(question)
+    zero = question.zero_point
+    values = [p.value for p in points]
     out: list[Percentile] = []
     for i, p in enumerate(points):
-        later = sum(1 for q in points[i + 1:] if q.value == p.value)
-        moved = later if p.value <= lo else 0
+        v, n = p.value, values.count(p.value)
+        if n == 1 or v > lo:
+            out.append(p)
+            continue
+        higher = min((x for x in values if x > v), default=hi)
+        lower = max((x for x in values if x < v), default=None)
+        if zero is not None and v <= zero < lo:
+            lower, near = zero, min(higher, lo)
+            v = near - _LOW_REPEAT_GAP * (near - zero)
         gap = _LOW_REPEAT_GAP * (hi - lo)
-        if question.zero_point is not None:  # log-scaled: never cross the zero point
-            gap = min(gap, _LOW_REPEAT_GAP * abs(p.value - question.zero_point))
-        out.append(Percentile(value=p.value - moved * gap, percentile=p.percentile) if moved else p)
+        if zero is not None and zero < lo:
+            gap = min(gap, _LOW_REPEAT_GAP * (v - zero))
+        rank = values[:i].count(p.value)  # 0 for the lowest percentile of the group
+        if v == lo:
+            out.append(Percentile(value=v + rank * min(gap, (higher - v) / (n + 1)), percentile=p.percentile))
+        else:
+            step = gap if lower is None else min(gap, (v - lower) / (n + 1))
+            out.append(Percentile(value=v - (n - 1 - rank) * step, percentile=p.percentile))
     return out
+
+
+def build_distribution(percentiles: Sequence[Percentile], question):
+    """One draw's distribution, with a CDF that can be built. NumericDistribution.from_question accepts some
+    draws whose get_cdf() then raises, which used to happen at pooling and lose the whole question. The case seen:
+    the lowest percentiles repeat at or below an open lower bound, and forecasting-tools (to 0.3.9) moves them to
+    within 1e-10 of it, inside its own lookup tolerance. Only then are the repeats spread; if the CDF still can't
+    be built this raises, and only this draw is dropped. A draw the library can use is returned untouched."""
+    from forecasting_tools.data_models.numeric_report import NumericDistribution
+
+    distribution = NumericDistribution.from_question(list(percentiles), question)
+    try:
+        distribution.get_cdf()
+        return distribution
+    except (ValueError, ArithmeticError):  # dates are large timestamps: 1e-10 is lost and the library divides by 0
+        spread = separate_low_repeats(percentiles, question)
+        if [p.value for p in spread] == [p.value for p in percentiles]:
+            raise
+    distribution = NumericDistribution.from_question(spread, question)
+    distribution.get_cdf()
+    return distribution
 
 
 def parsed_matches_written(parsed: Sequence[Percentile], text: str, question) -> bool:

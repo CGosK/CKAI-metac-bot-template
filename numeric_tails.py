@@ -67,7 +67,7 @@ def apply_floor(distribution, question, floor: float):
         )
         floored.get_cdf()  # publishing calls this: a floored CDF can pass the line above and still fail here
         return floored
-    except ValueError:  # the library refuses the floored CDF: submit the pooled forecast unchanged
+    except (ValueError, ArithmeticError):  # the library refuses the floored CDF: submit the pooled forecast unchanged
         return distribution
 
 

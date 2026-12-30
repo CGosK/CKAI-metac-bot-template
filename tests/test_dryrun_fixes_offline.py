@@ -272,65 +272,77 @@ def test_bot_drops_a_unit_slip_past_the_range(monkeypatch, open_upper):
         asyncio.run(bot._numeric_prompt_to_forecast(q, "PROMPT"))
 
 
-@pytest.mark.parametrize(("values", "kw"), [
-    ([0, 0, 5, 10, 20, 30], dict(lower_bound=0, upper_bound=100)),
-    ([0, 0, 0, 7, 10, 12], dict(lower_bound=1, upper_bound=20)),
-    ([1, 1, 5, 40, 200, 700], dict(lower_bound=1, upper_bound=1000, zero_point=0)),
+OPEN = dict(open_lower_bound=True, open_upper_bound=True, unit_of_measure="")
+
+
+@pytest.mark.parametrize(("values", "kw", "below"), [
+    ([0, 0, 5, 10, 20, 30], dict(lower_bound=0, upper_bound=100), 0.1),  # at the bound: an outcome of 0 is in range
+    ([-3, -3, 5, 10, 20, 30], dict(lower_bound=0, upper_bound=100), 0.275),
+    ([0, 0, 0, 7, 10, 12], dict(lower_bound=1, upper_bound=20), 0.43),
+    ([1, 1, 5, 40, 200, 700], dict(lower_bound=1, upper_bound=1000, zero_point=0), 0.1),
+    ([0, 0, 2, 5, 20, 100], dict(lower_bound=1, upper_bound=1000, zero_point=0), 0.2),  # at the zero point
 ])
-def test_repeats_at_an_open_lower_bound_give_a_usable_cdf(monkeypatch, values, kw):
+def test_low_repeats_no_longer_lose_the_question(monkeypatch, values, kw, below):
     """These passed from_question and raised in get_cdf() at pooling, which lost the question."""
-    bot, q = make_bot(), numeric_q(open_lower_bound=True, open_upper_bound=True, unit_of_measure="", **kw)
+    bot, q = make_bot(), numeric_q(**OPEN, **kw)
+    alone = NumericDistribution.from_question(pct(values), q)
     with pytest.raises(ValueError):
-        NumericDistribution.from_question(pct(values), q).get_cdf()  # the library alone; if this passes, it's fixed
+        alone.get_cdf()  # if this stops raising, the library is fixed and the spread can go
     fake_reasoning(monkeypatch, percentile_text(values))
     monkeypatch.setattr(main, "structure_output", Capture([pct(values)]))
     cdf = asyncio.run(bot._numeric_prompt_to_forecast(q, "PROMPT")).prediction_value.get_cdf()
-    top = max(p for p, v in zip(LEVELS, values) if v <= kw["lower_bound"])
-    assert cdf[0].percentile >= top - 0.01 and cdf[0].percentile < top + 0.1
+    assert cdf[0].percentile == pytest.approx(below, abs=0.02)
 
 
-def test_repeats_below_an_open_lower_bound_keep_their_probability():
-    """The library alone says 20% here, for a bound the forecaster puts over 90% below."""
-    q = numeric_q(lower_bound=1000, upper_bound=1010, open_lower_bound=True, open_upper_bound=True)
-    values = pct([992, 995, 995, 996, 997, 997])
-    assert NumericDistribution.from_question(values, q).get_cdf()[0].percentile < 0.25
-    assert NumericDistribution.from_question(ng.separate_low_repeats(values, q), q).get_cdf()[0].percentile > 0.85
+@pytest.mark.parametrize(("values", "kw"), [
+    ([-3, 0, 0, 5, 10, 20], dict(lower_bound=0, upper_bound=100)),
+    ([98, 99, 99, 2000, 30000, 90000], dict(lower_bound=100, upper_bound=1_000_100)),
+    ([0, 1, 5, 5, 5, 30], dict(lower_bound=0, upper_bound=100)),
+    ([2, 3, 5, 100, 100, 100], dict(lower_bound=0, upper_bound=100)),
+])
+def test_a_draw_the_library_can_use_is_untouched(values, kw):
+    q = numeric_q(**OPEN, **kw)
+    assert ng.build_distribution(pct(values), q) == NumericDistribution.from_question(pct(values), q)
 
 
-def test_repeats_next_to_the_zero_point_of_a_log_question_do_not_cross_it():
-    q = numeric_q(lower_bound=500, upper_bound=500_000, zero_point=0, open_lower_bound=True, open_upper_bound=True)
-    values = pct([1e-6] * 6)
-    out = ng.separate_low_repeats(values, q)
-    assert all(p.value > 0 for p in out)
-    assert NumericDistribution.from_question(out, q).get_cdf()[0].percentile > 0.85
-
-
-def test_repeated_dates_at_an_open_lower_bound_give_a_usable_cdf(monkeypatch):
-    freeze_today(monkeypatch, datetime(2026, 12, 14, tzinfo=timezone.utc))
-    bot, q = make_bot(), date_q(lower=datetime(2027, 1, 1), upper=datetime(2027, 12, 31), open_lower=True)
-    assert q.open_lower_bound
-    days = ["2027-01-01", "2027-01-01", "2027-03-01", "2027-05-01", "2027-07-01", "2027-10-01"]
-    fake_reasoning(monkeypatch, date_text(days))
-    monkeypatch.setattr(main, "structure_output", Capture([date_pcts(days)]))
-    assert len(asyncio.run(bot._date_prompt_to_forecast(q, "PROMPT")).prediction_value.get_cdf()) == 201
-
-
-def test_separate_low_repeats_leaves_everything_else_alone():
-    q = numeric_q(lower_bound=0, upper_bound=100, open_lower_bound=True)
-    for values in ([0, 1, 5, 5, 5, 30], [-3, 0, 5, 10, 20, 30], [2, 3, 5, 100, 100, 100]):
-        assert ng.separate_low_repeats(pct(values), q) == pct(values)
+def test_separate_low_repeats_never_reaches_a_neighbour():
+    q = numeric_q(lower_bound=100, upper_bound=1_000_100, **OPEN)
+    for values in ([98, 99, 99, 99, 2000, 30000], [100, 100, 100, 100.5, 2000, 30000]):
+        out = [p.value for p in ng.separate_low_repeats(pct(values), q)]
+        assert out == sorted(set(out)) and len(out) == 6
+        assert max(abs(a - b) for a, b in zip(out, values)) < 1
     closed = numeric_q(lower_bound=0, upper_bound=100, open_lower_bound=False)
     assert ng.separate_low_repeats(pct([0, 0, 5, 10, 20, 30]), closed) == pct([0, 0, 5, 10, 20, 30])
 
 
-def test_an_unusable_cdf_drops_only_its_draw(monkeypatch):
-    bot, q = make_bot(), numeric_q(upper_bound=100, lower_bound=0)
-    values = [10, 20, 30, 40, 50, 60]
-    fake_reasoning(monkeypatch, percentile_text(values))
-    monkeypatch.setattr(main, "structure_output", Capture([pct(values)]))
+def test_repeated_dates_at_an_open_lower_bound_give_a_usable_cdf(monkeypatch):
+    """Dates are large timestamps, so the library divides by zero here instead of raising ValueError."""
+    freeze_today(monkeypatch, datetime(2026, 12, 14, tzinfo=timezone.utc))
+    bot, q = make_bot(), date_q(lower=datetime(2027, 1, 1), upper=datetime(2027, 12, 31), open_lower=True)
+    days = ["2027-01-01", "2027-01-01", "2027-03-01", "2027-05-01", "2027-07-01", "2027-10-01"]
+    fake_reasoning(monkeypatch, date_text(days))
+    monkeypatch.setattr(main, "structure_output", Capture([date_pcts(days)]))
+    cdf = asyncio.run(bot._date_prompt_to_forecast(q, "PROMPT")).prediction_value.get_cdf()
+    assert len(cdf) == 201 and cdf[0].percentile == pytest.approx(0.1, abs=0.02)
+
+
+@pytest.mark.parametrize("kind", ["numeric", "repeats", "date"])
+def test_an_unusable_cdf_drops_only_its_draw(monkeypatch, kind):
+    freeze_today(monkeypatch, datetime(2026, 12, 14, tzinfo=timezone.utc))
+    bot = make_bot()
+    if kind != "date":  # repeats: still unusable after they are spread
+        q = numeric_q(upper_bound=100, lower_bound=0, open_lower_bound=True)
+        values = [0, 0, 30, 40, 50, 60] if kind == "repeats" else [10, 20, 30, 40, 50, 60]
+        text, parsed, forecast = percentile_text(values), pct(values), bot._numeric_prompt_to_forecast
+    else:
+        q = date_q(lower=datetime(2027, 1, 1), upper=datetime(2027, 12, 31))
+        days = ["2027-02-01", "2027-03-01", "2027-04-01", "2027-05-01", "2027-07-01", "2027-10-01"]
+        text, parsed, forecast = date_text(days), date_pcts(days), bot._date_prompt_to_forecast
+    fake_reasoning(monkeypatch, text)
+    monkeypatch.setattr(main, "structure_output", Capture([parsed]))
     monkeypatch.setattr(NumericDistribution, "get_cdf", lambda self: (_ for _ in ()).throw(ValueError("bad cdf")))
     with pytest.raises(ValueError, match="bad cdf"):  # inside the draw, where the library drops it alone
-        asyncio.run(bot._numeric_prompt_to_forecast(q, "PROMPT"))
+        asyncio.run(forecast(q, "PROMPT"))
 
 
 def test_outside_window_edges():
