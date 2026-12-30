@@ -87,6 +87,23 @@ def test_apply_floor_survives_the_library_standardisation():
     assert below >= 0.988 * 0.03 + 0.001 - 1e-6 and above >= 0.988 * 0.03 + 0.001 - 1e-6
 
 
+def test_apply_floor_keeps_the_pooled_forecast_when_the_floored_one_has_no_cdf(monkeypatch):
+    """from_question can accept a floored CDF that get_cdf() then rejects; publishing would have failed."""
+    from forecasting_tools import NumericDistribution
+
+    q = numeric_q()
+    sharp = dist(q, NUM11, SHARP)
+    real = NumericDistribution.get_cdf
+
+    def only_the_pooled_one(self):
+        if self is not sharp:
+            raise ValueError("no usable CDF")
+        return real(self)
+
+    monkeypatch.setattr(NumericDistribution, "get_cdf", only_the_pooled_one)
+    assert numeric_tails.apply_floor(sharp, q, 0.03) is sharp
+
+
 def test_apply_floor_never_changes_a_template_forecast():
     q = numeric_q()
     template = dist(q, [10, 20, 40, 60, 80, 90], [90, 94, 98, 102, 106, 110])

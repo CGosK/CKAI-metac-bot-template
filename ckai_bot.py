@@ -659,7 +659,7 @@ def llms_from_env() -> dict[str, str | GeneralLlm]:
         value = _env(var)
         if not value:
             continue
-        # asknews/... and smart-searcher/... are strategy names, not LLMs.
+        # asknews/..., smart-searcher/... and keenable are strategy names, not LLMs.
         if purpose == "researcher" and "claude-cli/" in value and not is_claude_cli(value):
             raise ClaudeCliRefused(
                 f"RESEARCHER_MODEL={value}: a search strategy would call claude-cli outside "
@@ -668,7 +668,7 @@ def llms_from_env() -> dict[str, str | GeneralLlm]:
         if purpose == "researcher" and (
             value.startswith("asknews/")
             or value.startswith("smart-searcher/")
-            or value == "no_research"
+            or value in ("no_research", "keenable")
         ):
             llms[purpose] = value
         else:
@@ -1146,7 +1146,9 @@ class CkaiBot(SpringTemplateBot2027):
                 raise ValueError(f"Guard G2: units mismatch suspected for {question.page_url}: {problem}")
             logger.warning(f"Guard G2: the re-parse for {question.page_url} fixed the units.")
         percentile_list = self._guard_g3(percentile_list, reasoning, question)
+        percentile_list = numeric_guards.separate_low_repeats(percentile_list, question)
         prediction = NumericDistribution.from_question(percentile_list, question)
+        prediction.get_cdf()  # raises here if unusable: this draw is dropped, not the whole question at pooling
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
@@ -1224,7 +1226,9 @@ class CkaiBot(SpringTemplateBot2027):
             else:
                 logger.warning(f"Guard G4: the re-ask for {question.page_url} gave dates from today on.")
         percentile_list = self._guard_g3(percentile_list, reasoning, question)
+        percentile_list = numeric_guards.separate_low_repeats(percentile_list, question)
         prediction = NumericDistribution.from_question(percentile_list, question)
+        prediction.get_cdf()  # raises here if unusable: this draw is dropped, not the whole question at pooling
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
@@ -1604,7 +1608,7 @@ def main() -> None:
     except ValueError as exc:
         sys.exit(str(exc))
     for kind, tid in tournaments.items():
-        source = TOURNAMENT_ID_VARS[kind] if _env(TOURNAMENT_ID_VARS[kind]) else "forecasting-tools default"
+        source = TOURNAMENT_ID_VARS[kind] if _env(TOURNAMENT_ID_VARS[kind]) else "built-in default"
         logger.info(f"{kind} tournament: {tid} ({source})")
     if effort:
         logger.info(f"Reasoning effort for OpenRouter forecasters: {effort}")

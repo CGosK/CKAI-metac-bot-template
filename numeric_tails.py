@@ -62,9 +62,11 @@ def apply_floor(distribution, question, floor: float):
     if new == heights or new[-1] >= 1:
         return distribution
     try:
-        return NumericDistribution.from_question(
+        floored = NumericDistribution.from_question(
             [Percentile(value=p.value, percentile=h) for p, h in zip(cdf, new)], question
         )
+        floored.get_cdf()  # publishing calls this: a floored CDF can pass the line above and still fail here
+        return floored
     except ValueError:  # the library refuses the floored CDF: submit the pooled forecast unchanged
         return distribution
 

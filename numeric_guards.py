@@ -473,6 +473,7 @@ FAR_REFUSE = 10.0  # ranges past a bound beyond which a linear numeric forecast 
 LOG_FACTOR_REFUSE = 100.0  # on log-scaled questions: a value more than 100x past a bound (from the zero point)
 _MIN_INRANGE = 1e-3  # declared in-range mass when no declared point is in range
 _STEP = 1e-4  # smallest gap kept between declared percentiles (the library needs 5e-5)
+_LOW_REPEAT_GAP = 1e-6  # of the range: how far apart repeated values at or below an open lower bound are put
 BOUND_TOLERANCE = 0.01  # the most the CDF at a bound may move from its target
 # The library's own out-of-range errors (0.3.7 and earlier: "the bounds"; 0.3.8: "the closed bounds").
 _TOO_FAR_ERRORS = ("far exceeding the bounds", "far exceeding the closed bounds", "No declared percentiles are within")
@@ -638,6 +639,27 @@ def fit_to_bounds(percentiles: Sequence[Percentile], question) -> Fit:
             return Fit(list(percentiles), False,
                        f"not fitted: the CDF at a bound would move from {target:.4f} to {got}")
     return Fit(fitted, True, "; ".join(notes))
+
+
+def separate_low_repeats(percentiles: Sequence[Percentile], question) -> list[Percentile]:
+    """Repeated values at or below an open lower bound (say p10 and p20 both at 0 on a 0 to 100 range), spread
+    a millionth of the range apart, downwards. forecasting-tools (to 0.3.8) spreads them by about 1e-10 of a unit,
+    inside its own lookup tolerance, so the CDF starts at 1 and get_cdf() raises during pooling, which loses
+    the whole question. The highest percentile keeps its value, so the CDF at the bound is unchanged. Repeats
+    elsewhere are left to the library, which handles them."""
+    if not question.open_lower_bound:
+        return list(percentiles)
+    lo, hi = _float_bounds(question)
+    gap = _LOW_REPEAT_GAP * (hi - lo)
+    if question.zero_point is not None:  # log-scaled: stay well above the zero point
+        gap = min(gap, _LOW_REPEAT_GAP * abs(lo - question.zero_point))
+    points = sorted(percentiles, key=lambda p: p.percentile)
+    out: list[Percentile] = []
+    for i, p in enumerate(points):
+        later = sum(1 for q in points[i + 1:] if q.value == p.value)
+        moved = later if p.value <= lo else 0
+        out.append(Percentile(value=p.value - moved * gap, percentile=p.percentile) if moved else p)
+    return out
 
 
 def parsed_matches_written(parsed: Sequence[Percentile], text: str, question) -> bool:

@@ -138,6 +138,14 @@ def test_model_settings_from_env():
     assert llms["parser"].model == "openrouter/test/parser"
 
 
+@pytest.mark.parametrize("name", ["keenable", "asknews/news-summaries", "smart-searcher/openrouter/test/x"])
+def test_research_strategies_are_names_not_models(monkeypatch, name):
+    import ckai_bot
+
+    monkeypatch.setenv("RESEARCHER_MODEL", name)
+    assert ckai_bot.llms_from_env()["researcher"] == name
+
+
 def test_predictions_spread_evenly():
     import ckai_bot
 

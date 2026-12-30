@@ -272,6 +272,51 @@ def test_bot_drops_a_unit_slip_past_the_range(monkeypatch, open_upper):
         asyncio.run(bot._numeric_prompt_to_forecast(q, "PROMPT"))
 
 
+@pytest.mark.parametrize(("values", "kw"), [
+    ([0, 0, 5, 10, 20, 30], dict(lower_bound=0, upper_bound=100)),
+    ([0, 0, 0, 7, 10, 12], dict(lower_bound=1, upper_bound=20)),
+    ([1, 1, 5, 40, 200, 700], dict(lower_bound=1, upper_bound=1000, zero_point=0)),
+])
+def test_repeats_at_an_open_lower_bound_give_a_usable_cdf(monkeypatch, values, kw):
+    """These passed from_question and raised in get_cdf() at pooling, which lost the question."""
+    bot, q = make_bot(), numeric_q(open_lower_bound=True, open_upper_bound=True, unit_of_measure="", **kw)
+    with pytest.raises(ValueError):
+        NumericDistribution.from_question(pct(values), q).get_cdf()  # the library alone; if this passes, it's fixed
+    fake_reasoning(monkeypatch, percentile_text(values))
+    monkeypatch.setattr(main, "structure_output", Capture([pct(values)]))
+    cdf = asyncio.run(bot._numeric_prompt_to_forecast(q, "PROMPT")).prediction_value.get_cdf()
+    top = max(p for p, v in zip(LEVELS, values) if v <= kw["lower_bound"])
+    assert cdf[0].percentile >= top - 0.01 and cdf[0].percentile < top + 0.1
+
+
+def test_repeated_dates_at_an_open_lower_bound_give_a_usable_cdf(monkeypatch):
+    freeze_today(monkeypatch, datetime(2026, 12, 14, tzinfo=timezone.utc))
+    bot, q = make_bot(), date_q(lower=datetime(2027, 1, 1), upper=datetime(2027, 12, 31), open_lower=True)
+    assert q.open_lower_bound
+    days = ["2027-01-01", "2027-01-01", "2027-03-01", "2027-05-01", "2027-07-01", "2027-10-01"]
+    fake_reasoning(monkeypatch, date_text(days))
+    monkeypatch.setattr(main, "structure_output", Capture([date_pcts(days)]))
+    assert len(asyncio.run(bot._date_prompt_to_forecast(q, "PROMPT")).prediction_value.get_cdf()) == 201
+
+
+def test_separate_low_repeats_leaves_everything_else_alone():
+    q = numeric_q(lower_bound=0, upper_bound=100, open_lower_bound=True)
+    for values in ([0, 1, 5, 5, 5, 30], [-3, 0, 5, 10, 20, 30], [2, 3, 5, 100, 100, 100]):
+        assert ng.separate_low_repeats(pct(values), q) == pct(values)
+    closed = numeric_q(lower_bound=0, upper_bound=100, open_lower_bound=False)
+    assert ng.separate_low_repeats(pct([0, 0, 5, 10, 20, 30]), closed) == pct([0, 0, 5, 10, 20, 30])
+
+
+def test_an_unusable_cdf_drops_only_its_draw(monkeypatch):
+    bot, q = make_bot(), numeric_q(upper_bound=100, lower_bound=0)
+    values = [10, 20, 30, 40, 50, 60]
+    fake_reasoning(monkeypatch, percentile_text(values))
+    monkeypatch.setattr(main, "structure_output", Capture([pct(values)]))
+    monkeypatch.setattr(NumericDistribution, "get_cdf", lambda self: (_ for _ in ()).throw(ValueError("bad cdf")))
+    with pytest.raises(ValueError, match="bad cdf"):  # inside the draw, where the library drops it alone
+        asyncio.run(bot._numeric_prompt_to_forecast(q, "PROMPT"))
+
+
 def test_outside_window_edges():
     assert not ng.outside_window([0, 300], 0, 100)  # exactly 2x the range past
     assert ng.outside_window([0, 300.1], 0, 100) and ng.outside_window([50, -200.1], 0, 100)
@@ -319,6 +364,20 @@ def test_bot_date_fits_42673_shape(monkeypatch):
     monkeypatch.setattr(main, "structure_output", Capture([date_pcts(days)]))
     result = asyncio.run(bot._date_prompt_to_forecast(q, "PROMPT"))
     assert len(result.prediction_value.get_cdf()) == 201
+    # The fitted values, not the declared ones: 0.3.8 accepts these dates unfitted, so a valid CDF proves nothing.
+    span = q.upper_bound - q.lower_bound
+    assert max(p.value for p in result.prediction_value.declared_percentiles) == pytest.approx(
+        (q.upper_bound + span).timestamp())
+
+
+def test_bot_drops_a_far_date_draw_the_parser_misread(monkeypatch):
+    freeze_today(monkeypatch, datetime(2026, 12, 14, tzinfo=timezone.utc))
+    bot, q = make_bot(), date_q(lower=datetime(2026, 3, 22), upper=datetime(2026, 12, 31))
+    days = ["2027-02-20", "2027-04-20", "2027-07-20", "2027-10-20", "2028-03-15", "2028-10-01"]
+    fake_reasoning(monkeypatch, date_text(days[:5] + ["2031-10-01"]))
+    monkeypatch.setattr(main, "structure_output", Capture([date_pcts(days)]))
+    with pytest.raises(ValueError, match="don't match the forecaster's written"):
+        asyncio.run(bot._date_prompt_to_forecast(q, "PROMPT"))
 
 
 def test_g4_reasks_once_then_uses_the_new_dates(monkeypatch):
