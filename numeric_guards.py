@@ -643,21 +643,23 @@ def fit_to_bounds(percentiles: Sequence[Percentile], question) -> Fit:
 
 def separate_low_repeats(percentiles: Sequence[Percentile], question) -> list[Percentile]:
     """Repeated values at or below an open lower bound (say p10 and p20 both at 0 on a 0 to 100 range), spread
-    a millionth of the range apart, downwards. forecasting-tools (to 0.3.8) spreads them by about 1e-10 of a unit,
-    inside its own lookup tolerance, so the CDF starts at 1 and get_cdf() raises during pooling, which loses
-    the whole question. The highest percentile keeps its value, so the CDF at the bound is unchanged. Repeats
-    elsewhere are left to the library, which handles them."""
+    a millionth of the range apart, downwards; the highest percentile keeps its value. forecasting-tools (to 0.3.9)
+    moves them all to within 1e-10 of the bound, inside its own lookup tolerance, which goes wrong in two ways:
+    if they are the lowest percentiles, the CDF starts at 1 and get_cdf() raises during pooling, which loses the
+    whole question; otherwise the probability below the bound is read from the wrong percentile (992, 995, 995,
+    996, 997, 997 on 1000 to 1010 gave 20% below 1000, not over 90%). Repeats elsewhere are left to the library,
+    which handles them."""
     if not question.open_lower_bound:
         return list(percentiles)
     lo, hi = _float_bounds(question)
-    gap = _LOW_REPEAT_GAP * (hi - lo)
-    if question.zero_point is not None:  # log-scaled: stay well above the zero point
-        gap = min(gap, _LOW_REPEAT_GAP * abs(lo - question.zero_point))
     points = sorted(percentiles, key=lambda p: p.percentile)
     out: list[Percentile] = []
     for i, p in enumerate(points):
         later = sum(1 for q in points[i + 1:] if q.value == p.value)
         moved = later if p.value <= lo else 0
+        gap = _LOW_REPEAT_GAP * (hi - lo)
+        if question.zero_point is not None:  # log-scaled: never cross the zero point
+            gap = min(gap, _LOW_REPEAT_GAP * abs(p.value - question.zero_point))
         out.append(Percentile(value=p.value - moved * gap, percentile=p.percentile) if moved else p)
     return out
 

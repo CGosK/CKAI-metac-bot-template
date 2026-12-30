@@ -75,7 +75,7 @@ def test_tournament_ids_default_to_this_season():
     import ckai_bot
     from forecasting_tools import MetaculusClient
 
-    assert ckai_bot.tournament_id("futureeval") == MetaculusClient.FE_SPRING_2027_ID == 33232
+    assert ckai_bot.tournament_id("futureeval") == MetaculusClient.CURRENT_AI_COMPETITION_ID == 33232
     assert ckai_bot.tournament_id("minibench") == MetaculusClient.CURRENT_MINIBENCH_ID
     assert ckai_bot.tournament_id("metaculus_cup") == MetaculusClient.CURRENT_METACULUS_CUP_ID
 
@@ -371,7 +371,7 @@ def _main(monkeypatch, *, credit=("ok", "fine"), bot=None, listing=None, dry_run
     monkeypatch.setattr(ckai_bot, "build_bot", lambda publish, models: bot)
     client = _ListingClient(listing or {})
     fake_client_class = type(
-        "FakeClient", (), {"__new__": lambda cls: client, "FE_SPRING_2027_ID": 111,
+        "FakeClient", (), {"__new__": lambda cls: client, "CURRENT_AI_COMPETITION_ID": 111,
                            "CURRENT_MINIBENCH_ID": "minibench", "CURRENT_METACULUS_CUP_ID": 222},
     )
     monkeypatch.setattr(ckai_bot, "MetaculusClient", fake_client_class)

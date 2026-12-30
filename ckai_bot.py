@@ -1313,8 +1313,7 @@ def tournament_id(kind: str) -> int | str:
     raw = _env(var)
     if raw is None:
         return {
-            # As in main.py: the library's CURRENT_AI_COMPETITION_ID is still Fall 2026 in 0.3.8.
-            "futureeval": MetaculusClient.FE_SPRING_2027_ID,
+            "futureeval": MetaculusClient.CURRENT_AI_COMPETITION_ID,
             "minibench": MetaculusClient.CURRENT_MINIBENCH_ID,
             "metaculus_cup": MetaculusClient.CURRENT_METACULUS_CUP_ID,
         }[kind]
@@ -1608,7 +1607,7 @@ def main() -> None:
     except ValueError as exc:
         sys.exit(str(exc))
     for kind, tid in tournaments.items():
-        source = TOURNAMENT_ID_VARS[kind] if _env(TOURNAMENT_ID_VARS[kind]) else "built-in default"
+        source = TOURNAMENT_ID_VARS[kind] if _env(TOURNAMENT_ID_VARS[kind]) else "forecasting-tools default"
         logger.info(f"{kind} tournament: {tid} ({source})")
     if effort:
         logger.info(f"Reasoning effort for OpenRouter forecasters: {effort}")

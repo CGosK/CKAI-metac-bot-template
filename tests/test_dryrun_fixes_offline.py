@@ -289,6 +289,22 @@ def test_repeats_at_an_open_lower_bound_give_a_usable_cdf(monkeypatch, values, k
     assert cdf[0].percentile >= top - 0.01 and cdf[0].percentile < top + 0.1
 
 
+def test_repeats_below_an_open_lower_bound_keep_their_probability():
+    """The library alone says 20% here, for a bound the forecaster puts over 90% below."""
+    q = numeric_q(lower_bound=1000, upper_bound=1010, open_lower_bound=True, open_upper_bound=True)
+    values = pct([992, 995, 995, 996, 997, 997])
+    assert NumericDistribution.from_question(values, q).get_cdf()[0].percentile < 0.25
+    assert NumericDistribution.from_question(ng.separate_low_repeats(values, q), q).get_cdf()[0].percentile > 0.85
+
+
+def test_repeats_next_to_the_zero_point_of_a_log_question_do_not_cross_it():
+    q = numeric_q(lower_bound=500, upper_bound=500_000, zero_point=0, open_lower_bound=True, open_upper_bound=True)
+    values = pct([1e-6] * 6)
+    out = ng.separate_low_repeats(values, q)
+    assert all(p.value > 0 for p in out)
+    assert NumericDistribution.from_question(out, q).get_cdf()[0].percentile > 0.85
+
+
 def test_repeated_dates_at_an_open_lower_bound_give_a_usable_cdf(monkeypatch):
     freeze_today(monkeypatch, datetime(2026, 12, 14, tzinfo=timezone.utc))
     bot, q = make_bot(), date_q(lower=datetime(2027, 1, 1), upper=datetime(2027, 12, 31), open_lower=True)
